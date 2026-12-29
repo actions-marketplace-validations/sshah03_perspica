@@ -108,20 +108,38 @@ impl ModelOption {
 
 /// Default Claude model for intent grouping.
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+/// Default Claude model for Learn. Lessons are long, so Learn uses the faster Sonnet unless you pick
+/// another model.
+pub const LEARN_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// The model Learn uses unless the user picks one: `--model` when given, Sonnet when the provider
+/// offers it, or else the provider's own model.
+pub fn learn_model(provider: &dyn LlmProvider, chosen: Option<&str>) -> String {
+    if let Some(m) = chosen.map(str::trim).filter(|m| !m.is_empty()) {
+        return m.to_string();
+    }
+    if provider.model_options().iter().any(|o| o.id == LEARN_CLAUDE_MODEL) {
+        return LEARN_CLAUDE_MODEL.to_string();
+    }
+    provider.model().to_string()
+}
 
 pub fn claude_models() -> Vec<ModelOption> {
     vec![
+        ModelOption::new("claude-opus-5-6", "Claude Opus 5.6", "Newest Opus. Anthropic keeps requests for 30 days"),
         ModelOption::new("claude-opus-5-5", "Claude Opus 5.5", "Strong grouping and grounded concerns (default)"),
         ModelOption::new("claude-sonnet-5-5", "Claude Sonnet 5.5", "Faster and cheaper; good for most diffs"),
         ModelOption::new("claude-haiku-5-5", "Claude Haiku 5.5", "Fastest and cheapest; a quick first pass"),
         ModelOption::new("claude-haiku-4-5", "Claude Haiku 4.5", "Older Haiku; a rough first pass, vaguer notes"),
-        ModelOption::new("claude-fable-5-1", "Claude Fable 5.1", "Most capable; slowest and most expensive"),
+        ModelOption::new("claude-fable-5-2", "Claude Fable 5.2", "Most capable; slowest and most expensive"),
     ]
 }
 
 // --- Claude Code CLI ---
 // Uses the user's existing Claude Code auth (Pro/Max OAuth, API key, etc.)
 // by running `claude -p`, so anyone with Claude Code set up has nothing to configure.
+
+pub const CLAUDE_CODE: &str = "Claude Code";
 
 pub struct ClaudeCodeProvider {
     model: String,
@@ -193,7 +211,7 @@ impl LlmProvider for ClaudeCodeProvider {
     fn supports_tools(&self) -> bool { true }
 
     fn name(&self) -> &str {
-        "Claude Code"
+        CLAUDE_CODE
     }
     fn model(&self) -> &str { &self.model }
     fn with_model(&self, model: &str) -> Box<dyn LlmProvider> { Box::new(ClaudeCodeProvider { model: model.to_string() }) }
@@ -691,7 +709,7 @@ pub async fn detect_provider(
     None
 }
 
-fn is_logged_out(msg: &str) -> bool {
+pub fn is_logged_out(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("not logged in") || m.contains("please run /login") || m.contains("invalid api key")
 }

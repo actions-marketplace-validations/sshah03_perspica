@@ -1,18 +1,26 @@
 mod git;
 mod render_tty;
+mod review;
+mod preview;
+mod writer;
+mod browser;
+mod door;
 mod render_json;
 mod intel;
 mod llm;
 mod web;
 mod deep;
 mod sessions;
+mod start;
 mod saved;
 mod decisions;
 mod learn;
+mod learn_cli;
 mod github;
+mod private;
 
 use clap::Parser;
-use perspica_core::cross_file::{BrokenReferenceEntry, CallSite, CrossFileManifest, FileChange};
+use perspica_core::cross_file::{BrokenReferenceEntry, CallSite, CrossFileManifest};
 use perspica_core::manifest::{Location, Side};
 use perspica_core::{DiffResult, Language};
 use serde::{Deserialize, Serialize};
@@ -23,7 +31,7 @@ use std::path::PathBuf;
     name = "perspica",
     about = "Review code changes by what they do",
     version,
-    after_help = "Examples:\n  perspica                      review the current branch (run inside a repo)\n  perspica old.ts new.ts\n  perspica --staged --web\n  perspica --git main...feature -s\n  perspica --pr 123 --web\n  perspica --pr 123 --post        post the review on your pull request\n  perspica github init           add the perspica check to a repository"
+    after_help = "Examples:\n  perspica                      review the current branch (run inside a repo)\n  perspica old.ts new.ts\n  perspica --staged --web\n  perspica --git main...feature -s\n  perspica --pr 123 --web\n  perspica learn                the concepts behind your change, with a quiz\n  perspica --pr 123 --post      post the review on your pull request\n  perspica github init          add the perspica check to a repository"
 )]
 struct Cli {
     /// Old file path
@@ -68,6 +76,14 @@ struct Cli {
     #[arg(long)]
     show_noise: bool,
 
+    /// Print new and deleted files in full in the terminal (by default the first 40 lines)
+    #[arg(long)]
+    full_diff: bool,
+
+    /// Set by `perspica learn`.
+    #[arg(long, hide = true)]
+    learn: bool,
+
     // -- Git integration --
     /// Diff staged changes
     #[arg(long)]
@@ -97,7 +113,7 @@ struct Cli {
     #[arg(short, long)]
     deep: bool,
 
-    /// LLM API key (better: set it in the environment, see the README)
+    /// LLM API key (better: set it in the environment, see docs/llm.md)
     #[arg(long)]
     api_key: Option<String>,
 
@@ -114,7 +130,7 @@ struct Cli {
     #[arg(long)]
     no_sessions: bool,
 
-    /// Run the LLM analysis again even if a saved one matches this diff
+    /// Run the LLM analysis again even if a saved one matches this diff. With `learn`, look for the concepts again
     #[arg(long)]
     fresh: bool,
 
@@ -202,6 +218,9 @@ pub struct SourceInfo {
     pub repo_url: Option<String>,
     #[serde(default)]
     pub pr_title: Option<String>,
+    /// The commit's subject, when the change is one commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default)]
     pub pr_url: Option<String>,
     /// PR description or commit messages, used as author context for the LLM.
@@ -236,13 +255,17 @@ impl MultiFileResult {
 }
 
 /// A page is made to be shared, so it leaves out everything from your own agent sessions: your prompts,
-/// Decisions, and which groups you asked for, in your words.
-fn for_sharing(multi: &mut MultiFileResult) {
+/// Decisions, which groups you asked for, and any sentence the model wrote that quotes or mentions them.
+/// Returns how many sentences were left out.
+fn for_sharing(multi: &mut MultiFileResult) -> usize {
+    let private = private::Private::of(multi);
+    private.result(multi);
     multi.source.sessions = Default::default();
     multi.decisions = None;
     if let Some(groups) = multi.intent_groups.as_mut() {
         intel::without_session_links(groups);
     }
+    private.dropped()
 }
 
 fn parse_language(lang_str: &str) -> Language {
@@ -279,138 +302,34 @@ fn main() {
         github::cli(&args[2..]);
         return;
     }
-    let cli = Cli::parse();
-    let format = if cli.json { "json" } else if cli.web { "web" } else { cli.format.as_str() };
-
-    // Gather inputs
-    let file_mode = cli.old_file.is_some() || cli.new_file.is_some();
-    let branch_base = match &cli.branch {
-        Some(b) => Some(b.as_str()),
-        None if !file_mode && !cli.staged && cli.git.is_none() && cli.pr.is_none() && git::repo_root().is_some() => Some(""),
-        None => None,
+    // `perspica learn [options]` takes the same options as a review.
+    let cli = if args.get(1).map(String::as_str) == Some("learn") {
+        let mut a = args.clone();
+        a[1] = "--learn".into();
+        Cli::parse_from(a)
+    } else {
+        Cli::parse()
     };
-    if !file_mode {
+    let format = if cli.json { "json" } else if cli.web { "web" } else { cli.format.as_str() }.to_string();
+
+    if !(cli.old_file.is_some() || cli.new_file.is_some()) {
         // git reports root-relative paths; run everything from the root.
         if let Some(root) = git::repo_root() {
             let _ = std::env::set_current_dir(root);
         }
     }
-    let mut source = SourceInfo { label: String::new(), pr_title: None, pr_url: None, author_context: None, sessions: Default::default(), window: None, detail: None, repo: None, repo_url: None };
-    let mut target: Option<git::Target> = None;
-    let diffs: Vec<git::GitFileDiff> = if let Some(pr) = cli.pr {
-        let (t, info) = git::pr_target(pr).unwrap_or_else(|e| fail(e));
-        source.label = format!("PR #{}", info.number);
-        source.detail = Some(format!("PR #{}: {}\n{}\n{}", info.number, info.title, info.url, t.detail()));
-        source.author_context = Some(format!("{}\n\n{}", info.title, info.body));
-        source.pr_title = Some(info.title);
-        source.pr_url = Some(info.url);
-        let d = git::collect(&t).unwrap_or_else(|e| fail(e));
-        target = Some(t);
-        d
-    } else if let Some(base) = branch_base {
-        let t = git::Target::branch(Some(base).filter(|b| !b.is_empty())).unwrap_or_else(|e| fail(e));
-        source.label = t.label();
-        source.detail = Some(t.detail());
-        source.author_context = git::commit_messages(&t);
-        let d = git::collect(&t).unwrap_or_else(|e| fail(e));
-        target = Some(t);
-        d
-    } else if cli.staged || cli.git.is_some() {
-        let t = if cli.staged { git::Target::Staged } else { git::Target::from_spec(cli.git.as_deref()).unwrap_or_else(|e| fail(e)) };
-        source.label = t.label();
-        source.detail = Some(t.detail());
-        source.author_context = git::commit_messages(&t);
-        let d = git::collect(&t).unwrap_or_else(|e| fail(e));
-        target = Some(t);
-        d
-    } else {
-        file_pair_input(&cli)
-    };
-
-    // Agent sessions describe the local user's own work only.
-    if let (Some(t), false) = (&target, cli.no_sessions || target.as_ref().is_some_and(|t| !git::is_own_change(t))) {
-        if let (Some(root), Some(since)) = (git::repo_root(), git::base_time(t)) {
-            let changed: Vec<String> = diffs.iter().map(|d| d.new_path.clone()).collect();
-            // A little slack: the commit is made just after the last prompt's work.
-            let until = git::head_time(t).map(|h| h + 120);
-            source.sessions = sessions::find(&root, &changed, since, until);
-            source.window = Some(sessions::Window { root, changed, since, until });
-            // Reading transcripts should never be silent.
-            let ctx = &source.sessions;
-            if !ctx.is_empty() {
-                let mut agents: Vec<&str> = ctx.sessions.iter().map(|s| if s.agent == "codex" { "Codex" } else { "Claude Code" }).collect();
-                agents.dedup();
-                let n = ctx.sessions.len();
-                eprintln!("Using your prompts from {n} {} session{} that edited these files (--no-sessions to skip).",
-                    agents.join(" and "), if n == 1 { "" } else { "s" });
-            }
-        }
-    }
-
-    if target.is_some() {
-        if let Some((name, url)) = git::repo_identity() {
-            source.repo = Some(name);
-            source.repo_url = url;
-        }
-    }
-
-    if diffs.is_empty() {
-        eprintln!("No changes found{}.", if source.label.is_empty() { String::new() } else { format!(" ({})", source.label) });
+    let review::Loaded { mut multi, target, key } = review::load(&cli).unwrap_or_else(|e| fail(e));
+    if multi.files.is_empty() {
+        let label = &multi.source.label;
+        eprintln!("No changes found{}.", if label.is_empty() { String::new() } else { format!(" ({label})") });
         std::process::exit(0);
-    }
-
-    // Analyze
-    let changes: Vec<FileChange> = diffs.iter().map(|d| {
-        let hunks = git::parse_unified_diff(&d.raw_unified_diff);
-        FileChange {
-            old_path: d.old_path.clone(),
-            new_path: d.new_path.clone(),
-            old_source: d.old_content.clone(),
-            new_source: d.new_content.clone(),
-            language: d.language,
-            display_hunks: if hunks.is_empty() && !d.binary { None } else { Some(hunks) },
-            role: d.role,
-        }
-    }).collect();
-    let analysis = perspica_core::analyze_multi(&changes).unwrap_or_else(|e| fail(format!("analysis failed: {e}")));
-    drop(changes);
-
-    let files: Vec<FileEntry> = diffs.into_iter().map(|d| FileEntry {
-        old_path: d.old_path,
-        new_path: d.new_path,
-        language: format!("{:?}", d.language),
-        old_source: d.old_content,
-        new_source: d.new_content,
-        status: d.status.to_string(),
-        binary: d.binary,
-    }).collect();
-
-    let mut multi = MultiFileResult {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        source,
-        files,
-        results: analysis.file_results.into_iter().map(|(_, r)| r).collect(),
-        cross_file: analysis.cross_file,
-        intent_groups: None,
-        summary: None,
-        concerns: vec![],
-        llm_provider: None,
-        llm_model: None,
-        llm_saved_at: None,
-        llm_error: None,
-        learn: None,
-        decisions: None,
-    };
-
-    if let Some(t) = &target {
-        enrich_with_repo_references(&mut multi, t);
     }
 
     // Optional LLM analysis
     let rt = tokio::runtime::Runtime::new().unwrap_or_else(|e| fail(e));
     let wants_llm = cli.summarize || cli.deep;
     let detect = llm::Detect { api_key: cli.api_key.clone(), provider: cli.provider.clone(), model: cli.model.clone() };
-    let provider = if wants_llm || format == "web" {
+    let provider = if wants_llm || format == "web" || cli.learn {
         rt.block_on(detect.run())
     } else {
         None
@@ -419,9 +338,8 @@ fn main() {
 
     // A saved analysis of this exact diff: shown in the viewer, and reused by -s
     // when it came from the same model and depth (unless --fresh).
-    let key = saved::key(&multi);
     let mut reused = false;
-    if let Some(s) = saved::load(&key).filter(|_| !cli.fresh) {
+    if let Some(s) = saved::load(&key, &multi).filter(|_| !cli.fresh) {
         let matches = cli.model.as_deref().is_none_or(|m| m == s.model) && (!cli.deep || s.depth == "thorough");
         if wants_llm && matches {
             eprintln!("Using the saved analysis of this diff by {} from {}; --fresh to run it again.", s.model, ago(s.saved_at));
@@ -448,24 +366,22 @@ fn main() {
 
     // Render
     if wants_llm && multi.llm_error.is_none() {
-        if let (Some(groups), Some(p)) = (&multi.intent_groups, &provider) {
-            saved::save(&key, &saved::SavedAnalysis {
-                provider: p.name().to_string(),
-                model: p.model().to_string(),
-                depth: if cli.deep { "thorough" } else { "standard" }.into(),
-                saved_at: saved::now(),
-                groups: groups.clone(),
-                summary: multi.summary.clone().unwrap_or_default(),
-                concerns: multi.concerns.clone(),
-            });
+        if let (Some(_), Some(p)) = (&multi.intent_groups, &provider) {
+            saved::save(&key, &saved::SavedAnalysis::of(&multi, p.name(), p.model(), cli.deep));
         }
     }
 
-    // A pull request's own review, or the current branch's, can be posted on it.
-    let share = target.as_ref().filter(|t| cli.pr.is_some() || matches!(t, git::Target::Branch { .. }))
-        .map(|t| github::Share { pr: cli.pr, head: git::reviewed_commit(t) });
+    if cli.learn {
+        let Some(p) = provider else {
+            fail(format!("Learn needs a model.\n{}", rt.block_on(llm::setup()).hint()));
+        };
+        let opts = learn_cli::Options { full: cli.full_context, fresh: cli.fresh, color: !cli.no_color };
+        learn_cli::run(&mut multi, p, cli.model.as_deref(), &key, opts, &rt);
+        return;
+    }
+
     if cli.post {
-        let Some(share) = share else { fail("--post shares the review of a pull request. Run it on your PR's branch, or with --pr N.") };
+        let Some(share) = review::share(&cli, target.as_ref()) else { fail("--post shares the review of a pull request. Run it on your PR's branch, or with --pr N.") };
         let mut settings = saved::load_post_settings();
         for (flag, value) in [(cli.concerns, &mut settings.concerns), (cli.lessons, &mut settings.lessons), (cli.quiz_score, &mut settings.quiz_score), (cli.ask_quiz, &mut settings.ask_quiz), (cli.require_quiz, &mut settings.require_quiz)] {
             if let Some(v) = flag { *value = v; }
@@ -476,51 +392,21 @@ fn main() {
         return;
     }
 
-    match format {
+    match format.as_str() {
         "json" => render_json::render_multi(&multi),
         "html" => {
-            for_sharing(&mut multi);
+            let left_out = for_sharing(&mut multi);
+            if left_out > 0 {
+                eprintln!("Left out {left_out} {} that quoted or mentioned your agent sessions.", if left_out == 1 { "sentence" } else { "sentences" });
+            }
             if let Err(e) = std::fs::write(&cli.out, web::export_html(&multi)) {
                 fail(format!("could not write {}: {e}", cli.out.display()));
             }
             eprintln!("Wrote {}", cli.out.display());
         }
-        "web" => rt.block_on(web::serve(multi, cli.port, provider, detect, !cli.no_open, key, share)),
-        _ => render_tty::render_multi(&multi, !cli.no_color, cli.show_noise),
+        "web" => rt.block_on(web::serve(cli, review::Loaded { multi, target, key }, provider, detect)),
+        _ => render_tty::render_multi(&multi, !cli.no_color, cli.show_noise, cli.full_diff),
     }
-}
-
-/// Two files on disk (or one missing, for added/deleted).
-fn file_pair_input(cli: &Cli) -> Vec<git::GitFileDiff> {
-    let (Some(old_path), Some(new_path)) = (&cli.old_file, &cli.new_file) else {
-        eprintln!("Usage: perspica <old_file> <new_file>");
-        eprintln!("       perspica [--branch [<base>]] | --staged | --git [<range>] | --pr <number>");
-        eprintln!("Run `perspica --help` for all options.");
-        std::process::exit(1);
-    };
-    let read = |p: &PathBuf| std::fs::read(p).unwrap_or_else(|e| fail(format!("reading {}: {e}", p.display())));
-    let (old_bytes, new_bytes) = (read(old_path), read(new_path));
-    let binary = old_bytes.contains(&0) || new_bytes.contains(&0);
-    let language = match &cli.language {
-        Some(l) => parse_language(l),
-        None => Language::from_path(&new_path.display().to_string()),
-    };
-    let raw = git::no_index_diff(&old_path.display().to_string(), &new_path.display().to_string()).unwrap_or_default();
-    if old_bytes == new_bytes {
-        return vec![];
-    }
-    vec![git::GitFileDiff {
-        old_path: old_path.display().to_string(),
-        new_path: new_path.display().to_string(),
-        old_content: if binary { String::new() } else { String::from_utf8_lossy(&old_bytes).into_owned() },
-        new_content: if binary { String::new() } else { String::from_utf8_lossy(&new_bytes).into_owned() },
-        language: if binary { Language::Unknown } else { language },
-        raw_unified_diff: raw,
-        status: 'M',
-        binary,
-        // Comparing two files directly means reviewing them as code, wherever they live.
-        role: Some(perspica_core::roles::FileRole::Source),
-    }]
 }
 
 /// Search the whole repository (not just changed files) for references to
@@ -774,7 +660,7 @@ mod tests {
         let mut multi = MultiFileResult {
             version: "0".into(),
             source: SourceInfo {
-                label: "x".into(), detail: None, repo: None, repo_url: None, pr_title: None, pr_url: None, author_context: None, window: None,
+                label: "x".into(), detail: None, repo: None, repo_url: None, pr_title: None, title: None, pr_url: None, author_context: None, window: None,
                 sessions: sessions::SessionContext {
                     sessions: vec![],
                     requirements: vec![sessions::Requirement { id: "R1".into(), session: "s".into(), timestamp: "t".into(), text: prompt.into() }],
@@ -785,7 +671,7 @@ mod tests {
             cross_file: Default::default(),
             intent_groups: Some(vec![serde_json::from_value(serde_json::json!({
                 "label": "Decisions tab", "entry_ids": [1], "origin": "requested", "requirement": {"id": "R1", "quote": prompt}})).unwrap()]),
-            summary: None,
+            summary: Some("Adds tabs. Only have the one that's clicked showing, as asked.".into()),
             concerns: vec![],
             llm_provider: None,
             llm_model: None,
@@ -794,7 +680,8 @@ mod tests {
             learn: None,
             decisions: Some(Default::default()),
         };
-        for_sharing(&mut multi);
+        assert_eq!(for_sharing(&mut multi), 1, "the sentence quoting the prompt");
+        assert_eq!(multi.summary.as_deref(), Some("Adds tabs."));
         let page = web::export_html(&multi);
         assert!(!page.contains("clicked showing"), "no prompt text anywhere on the page");
         let tag = r#"<script id="perspica-data" type="application/json">"#;

@@ -124,6 +124,9 @@ pub struct Stamp {
     pub changed_lines: usize,
     pub mechanical_lines: usize,
     pub test_lines: usize,
+    /// The entry point to read first, and how many changed functions it leads to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<(Span, usize)>,
     /// Files whose changes are all mechanical (formatting, renames, moves) or generated.
     pub skim: Vec<String>,
     /// Files with diffs too big for GitHub to show by default. Links to their lines open the file instead.
@@ -149,6 +152,9 @@ pub struct Stamp {
     pub learn_nothing: bool,
     /// Places the change may have broken: references to removed names, calls not updated.
     pub annotations: Vec<Annotation>,
+    /// Sentences left out because they quoted or mentioned the author's agent sessions. Not in the comment.
+    #[serde(skip)]
+    pub left_out: usize,
 }
 
 /// Lines of one file in the diff.
@@ -325,7 +331,7 @@ pub fn stamp(multi: &MultiFileResult, settings: &PostSettings, score: Score, sha
         }
     }
     annotations.dedup();
-    Stamp {
+    let mut s = Stamp {
         v: 1,
         sha: sha.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -334,6 +340,7 @@ pub fn stamp(multi: &MultiFileResult, settings: &PostSettings, score: Score, sha
         changed_lines: multi.results.iter().map(|r| r.review.changed_lines).sum(),
         mechanical_lines: multi.results.iter().map(|r| r.review.mechanical_lines).sum(),
         test_lines: multi.results.iter().map(|r| r.review.test_lines).sum(),
+        start: crate::start::entry(multi).and_then(|e| Some((Span { name: e.name.to_string(), path: e.file.to_string(), start: e.line?, end: e.line?, old: false }, e.leads))),
         skim: multi.files.iter().zip(&multi.results)
             .filter(|(_, r)| r.review.changed_lines > 0 && (r.review.generated || r.review.mechanical_lines >= r.review.changed_lines))
             .map(|(f, _)| f.new_path.clone()).collect(),
@@ -351,7 +358,13 @@ pub fn stamp(multi: &MultiFileResult, settings: &PostSettings, score: Score, sha
         learn_nothing: multi.learn.as_ref().is_some_and(|l| l.nothing.is_some() && l.concepts.is_empty()),
         quiz,
         annotations,
-    }
+        left_out: 0,
+    };
+    // The model read the author's own prompts, and nothing it wrote may quote or mention them here.
+    let private = crate::private::Private::of(multi);
+    private.stamp(&mut s);
+    s.left_out = private.dropped();
+    s
 }
 
 fn capitalized(s: &str) -> String {
@@ -380,6 +393,21 @@ impl Stamp {
         }
         if !self.annotations.is_empty() {
             parts.push(format!("{} may need updating", plural(self.annotations.len(), "place", "places")));
+        }
+        parts.join(" · ")
+    }
+
+    /// The check's title when the author posted nothing. What it found comes first, so the checks list
+    /// says at a glance whether there's anything to look at.
+    pub fn structural_headline(&self) -> String {
+        let mut parts = vec![if self.annotations.is_empty() {
+            "Nothing to flag".to_string()
+        } else {
+            format!("{} may need updating", plural(self.annotations.len(), "place", "places"))
+        }];
+        parts.push(format!("{} changed", plural(self.files, "file", "files")));
+        if self.mechanical_lines > 0 {
+            parts.push(format!("{} of {} changed lines are mechanical", group_digits(self.mechanical_lines), group_digits(self.changed_lines)));
         }
         parts.join(" · ")
     }
@@ -441,6 +469,15 @@ impl Stamp {
             Some((repo, _)) => format!("[{path}:{line}]({repo}/blob/{}/{path}#L{line})", self.sha),
             None => format!("`{path}:{line}`"),
         }
+    }
+
+    /// The entry point to read first. Left out with groups, since those are numbered in reading order.
+    fn start_line(&self) -> Option<String> {
+        if !self.groups.is_empty() { return None; }
+        let (s, leads) = self.start.as_ref()?;
+        let l = self.link(s);
+        let name = match l.split_once("](") { Some((_, url)) => format!("[`{}`]({url}", s.name), None => format!("`{}` in {l}", s.name) };
+        Some(format!("**Start with** {name}. {}", crate::start::leads_to(*leads)).trim_end().to_string())
     }
 
     /// Code names in `text` linked to the changes they name.
@@ -596,6 +633,9 @@ fn render(s: &Stamp, graded: bool) -> String {
     let mut out = vec![MARK.to_string(), format!("**perspica** · {}", s.headline())];
     if let Some(sum) = &s.summary {
         out.push(s.linked(sum));
+    }
+    if let Some(start) = s.start_line() {
+        out.push(start);
     }
     if let Some(badge) = author_badge(s) {
         out.push(badge);
@@ -784,8 +824,11 @@ pub fn render_html(repo: &str, markdown: &str) -> Option<String> {
 }
 
 /// What's worth saying before the author posts.
-pub fn notes(pr: &PrState, settings: &PostSettings, multi: &MultiFileResult, score: Score) -> Vec<String> {
+pub fn notes(pr: &PrState, settings: &PostSettings, multi: &MultiFileResult, score: Score, s: &Stamp) -> Vec<String> {
     let mut notes = vec![];
+    if s.left_out > 0 {
+        notes.push(format!("Left out {} that quoted or mentioned your agent sessions.", plural(s.left_out, "sentence", "sentences")));
+    }
     if multi.intent_groups.as_ref().is_none_or(|g| g.iter().all(|g| g.mechanical)) {
         notes.push("There's no Analyze result for this diff, so the comment has only the basic summary. Analyze first to add what each change is for, and concerns.".into());
     }
@@ -842,7 +885,7 @@ pub fn post_cli(multi: &MultiFileResult, share: &Share, settings: PostSettings, 
     let used = effective(&settings, &pr);
     let s = stamp(multi, &used, score, &pr.head, &format!("{}/files", pr.url));
     println!("{}\n", preview(&s, pr.action));
-    for n in notes(&pr, &settings, multi, score) {
+    for n in notes(&pr, &settings, multi, score, &s) {
         eprintln!("Note: {n}");
     }
     eprintln!("{} Change what's in it with --concerns, --lessons, --quiz-score, --ask-quiz or --require-quiz (=false to leave one out). perspica remembers your choice.", describe(&s));
@@ -1080,14 +1123,18 @@ pub fn check_run(stamp: Option<&Stamp>, head: &str, graded: &[Graded], own: Opti
     let Some(s) = stamp else {
         let own = own?;
         let mut out = vec!["perspica's structural review of this pull request. It uses no model and sends nothing anywhere.\n".to_string()];
+        if own.annotations.is_empty() {
+            out.push("Nothing to flag. No reference or call in the repository looks broken by this change.\n".to_string());
+        }
         out.push(glance(own));
+        out.extend(own.start_line().map(|l| format!("{l}\n")));
         for sec in own.sections(true) { section(&mut out, sec); }
         out.push(format!("The author can add what each change is for, risks, lessons and a quiz by running `perspica --pr {pr} --post` on their machine. [About perspica]({HOME})"));
         if rules.author_quiz {
             out.insert(0, format!("> {AUTHOR_RULE} To take it, run `perspica --pr {pr} --web`, take the quiz in Learn, then Post to the pull request.\n"));
-            return Some(CheckRun { status: "in_progress", conclusion: None, title: format!("Waiting on the author's quiz · {}", own.headline()), summary: fit_summary(out.join("\n")), annotations: cap(&own.annotations) });
+            return Some(CheckRun { status: "in_progress", conclusion: None, title: format!("Waiting on the author's quiz · {}", own.structural_headline()), summary: fit_summary(out.join("\n")), annotations: cap(&own.annotations) });
         }
-        return Some(CheckRun { status: "completed", conclusion: Some("success"), title: own.headline(), summary: fit_summary(out.join("\n")), annotations: cap(&own.annotations) });
+        return Some(CheckRun { status: "completed", conclusion: Some("success"), title: own.structural_headline(), summary: fit_summary(out.join("\n")), annotations: cap(&own.annotations) });
     };
     let passed: Vec<&Graded> = graded.iter().filter(|g| g.passed()).collect();
     let by = if passed.is_empty() { String::new() } else { format!("Quiz passed by {}", passed.iter().map(|g| g.user.clone()).collect::<Vec<_>>().join(", ")) };
@@ -1113,8 +1160,10 @@ pub fn check_run(stamp: Option<&Stamp>, head: &str, graded: &[Graded], own: Opti
             shown.test_lines = own.test_lines;
             shown.skim = own.skim.clone();
             shown.annotations = own.annotations.clone();
+            shown.start = own.start.clone();
         } else {
             shown.annotations.clear();
+            shown.start = None;
         }
     }
     let title = [lead, s.author_title(), shown.headline()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -1136,6 +1185,7 @@ pub fn check_run(stamp: Option<&Stamp>, head: &str, graded: &[Graded], own: Opti
         out.push(format!("{}\n", shown.linked(sum)));
     }
     out.push(glance(&shown));
+    out.extend(shown.start_line().map(|l| format!("{l}\n")));
     for sec in shown.sections(true) { section(&mut out, sec); }
     if !s.quiz.is_empty() {
         let mut q = vec![format!("{} in the perspica comment{}. Reviewers answer by replying with `/quiz` and their answers.\n",
@@ -1258,9 +1308,16 @@ async fn run_action() -> Result<(), String> {
     };
     let event_name = env("GITHUB_EVENT_NAME")?;
     let event: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(env("GITHUB_EVENT_PATH")?).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    // On a pull request from a fork, these events get a token that can't write. perspica-fork.yml runs when
+    // this run finishes, with one that can, and does the work then.
+    if matches!(event_name.as_str(), "pull_request" | "pull_request_review") && from_fork(&event["pull_request"], &api.repo) {
+        println!("perspica: this pull request is from a fork, so this run can't write to it. The perspica-fork workflow updates it when this run finishes.");
+        return Ok(());
+    }
     let number = match event_name.as_str() {
         "pull_request" | "pull_request_target" | "pull_request_review" => event["pull_request"]["number"].as_u64(),
         "issue_comment" if !event["issue"]["pull_request"].is_null() => event["issue"]["number"].as_u64(),
+        "workflow_run" => relayed_pr(&api, &event).await?,
         _ => None,
     };
     let Some(number) = number else {
@@ -1268,6 +1325,10 @@ async fn run_action() -> Result<(), String> {
         return Ok(());
     };
     let pr = api.send(reqwest::Method::GET, &format!("pulls/{number}"), None).await?;
+    if event_name == "workflow_run" && !from_fork(&pr, &api.repo) {
+        println!("perspica: pull request #{number} isn't from a fork, so the perspica workflow has updated it already.");
+        return Ok(());
+    }
     let head = pr["head"]["sha"].as_str().unwrap_or_default().to_string();
     let author = pr["user"]["login"].as_str().unwrap_or_default().to_string();
     let files_url = format!("{}/files", pr["html_url"].as_str().unwrap_or_default());
@@ -1344,6 +1405,34 @@ async fn run_action() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a pull request comes from another repository. A fork that's since been deleted counts.
+fn from_fork(pr: &serde_json::Value, repo: &str) -> bool {
+    pr["head"]["repo"]["full_name"].as_str().is_none_or(|r| !r.eq_ignore_ascii_case(repo))
+}
+
+/// For perspica-fork.yml: the open pull request that the perspica run it follows was for. GitHub doesn't
+/// say for a fork's run, and on a review it even gives this repository as the head, so this looks for the
+/// run's commit among the open pull requests.
+async fn relayed_pr(api: &Api, event: &serde_json::Value) -> Result<Option<u64>, String> {
+    let mut open = vec![];
+    for page in 1..=10 {
+        let v = api.send(reqwest::Method::GET, &format!("pulls?state=open&per_page=100&page={page}"), None).await?;
+        let items = v.as_array().cloned().unwrap_or_default();
+        let full = items.len() == 100;
+        open.extend(items);
+        if !full { break; }
+    }
+    let run = &event["workflow_run"];
+    Ok(pick_relayed(&open, run["head_sha"].as_str().unwrap_or_default(), run["head_repository"]["full_name"].as_str(), run["head_branch"].as_str()))
+}
+
+/// The pull request at the run's commit, or else the one on the run's branch, which has moved on since.
+fn pick_relayed(prs: &[serde_json::Value], sha: &str, repo: Option<&str>, branch: Option<&str>) -> Option<u64> {
+    prs.iter().find(|p| !sha.is_empty() && p["head"]["sha"] == sha)
+        .or_else(|| prs.iter().find(|p| repo.is_some() && p["head"]["repo"]["full_name"].as_str() == repo && p["head"]["ref"].as_str() == branch))
+        .and_then(|p| p["number"].as_u64())
+}
+
 /// perspica's structural review of the PR, run by this same binary. It reads the code and runs none of it.
 fn review_pr(number: u64, head: &str, files_url: &str) -> Result<Stamp, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1383,18 +1472,18 @@ fn status_description(title: &str) -> String {
 
 // --- Setting up the Action ---
 
+/// What reviews pull requests and grades the quiz, in `.github/workflows/perspica.yml`.
 pub fn workflow(author_quiz: bool) -> String {
     let v = env!("CARGO_PKG_VERSION");
     format!(r#"# perspica: a summary check on every pull request, and the reviewer quiz when an author asks for one.
-# Written by `perspica github init`.
+# Written by `perspica github init`, with perspica-fork.yml.
 name: perspica
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
   issue_comment:
     types: [created, edited]
-  # Reviewers can answer the quiz as they approve. On a PR from a fork this event can't write, so those
-  # answers are graded on the next event instead.
+  # Reviewers can answer the quiz as they approve.
   pull_request_review:
     types: [submitted]
 permissions:
@@ -1411,7 +1500,7 @@ jobs:
   update:
     # Comments only matter on pull requests: perspica's own, and quiz answers.
     if: >-
-      github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review' ||
+      github.event_name == 'pull_request' || github.event_name == 'pull_request_review' ||
       (github.event.issue.pull_request && (contains(github.event.comment.body, 'perspica:data') || contains(github.event.comment.body, '/quiz')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1421,6 +1510,45 @@ jobs:
         with:
           # "true": the check waits until the pull request's author has answered every question in
           # perspica's quiz right. They can retake it. Make the check required to block merging until then.
+          require-author-quiz: "{author_quiz}"
+"#)
+}
+
+/// What updates the check on pull requests from forks, in `.github/workflows/perspica-fork.yml`.
+pub fn fork_workflow(author_quiz: bool) -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    format!(r#"# perspica: the check on pull requests from forks.
+# Written by `perspica github init`, with perspica.yml.
+#
+# On a pull request from a fork, GitHub gives perspica.yml a token that can't write, so it can't update
+# the check. This runs when perspica.yml finishes, from your default branch, with a token that can. It
+# reads the pull request through GitHub's API and runs none of its code.
+name: perspica-fork
+on:
+  workflow_run:
+    workflows: [perspica]
+    types: [completed]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+  statuses: write
+concurrency:
+  group: perspica-fork-${{{{ github.event.workflow_run.head_repository.full_name }}}}-${{{{ github.event.workflow_run.head_branch }}}}
+jobs:
+  update:
+    # Only for a fork's pull request, which is when GitHub lists no pull request for the run. Otherwise
+    # perspica.yml has done it already, and this is skipped.
+    if: >-
+      toJSON(github.event.workflow_run.pull_requests) == '[]' &&
+      (github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'pull_request_review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: sshah03/perspica@v{v}
+        with:
+          # Keep this the same as in perspica.yml.
           require-author-quiz: "{author_quiz}"
 "#)
 }
@@ -1449,27 +1577,29 @@ fn init(author_quiz: bool) {
         eprintln!("perspica: run this inside the repository");
         std::process::exit(1);
     };
-    let path = root.join(".github/workflows/perspica.yml");
-    let text = workflow(author_quiz);
-    let before = std::fs::read_to_string(&path).ok();
-    if before.as_deref() == Some(text.as_str()) {
-        println!(".github/workflows/perspica.yml is already up to date.");
-    } else {
+    for (name, text) in [("perspica.yml", workflow(author_quiz)), ("perspica-fork.yml", fork_workflow(author_quiz))] {
+        let path = root.join(".github/workflows").join(name);
+        let before = std::fs::read_to_string(&path).ok();
+        if before.as_deref() == Some(text.as_str()) {
+            println!(".github/workflows/{name} is already up to date.");
+            continue;
+        }
         if let Err(e) = std::fs::create_dir_all(path.parent().expect("has a parent")).and_then(|_| std::fs::write(&path, &text)) {
             eprintln!("perspica: couldn't write {}: {e}", path.display());
             std::process::exit(1);
         }
-        println!("{} .github/workflows/perspica.yml.", if before.is_some() { "Updated" } else { "Wrote" });
+        println!("{} .github/workflows/{name}.", if before.is_some() { "Updated" } else { "Wrote" });
     }
     let settings = crate::git::repo_identity().and_then(|(_, url)| url).map(|u| format!("{u}/settings/branches")).unwrap_or_else(|| "the repository's Settings, under Branches".into());
     println!("
 Next:
-  1. Commit it and merge it into your default branch. Pull requests get the check from there.
+  1. Commit both and merge them into your default branch. Pull requests get the check from there.
   2. Post from your machine with `perspica --pr <number> --post`, or Post in the viewer.
 
-Every pull request then gets a perspica check with a summary. When an author asks reviewers to
-take the quiz, the check waits until one passes. To keep a pull request from merging until then,
-make `{CHECK}` a required check in {settings}.");
+Every pull request then gets a perspica check with a summary. perspica-fork.yml is what updates it
+on pull requests from forks. When an author asks reviewers to take the quiz, the check waits until
+one passes. To keep a pull request from merging until then, make `{CHECK}` a required check in
+{settings}.");
 }
 
 #[cfg(test)]
@@ -1482,7 +1612,7 @@ mod tests {
 
     fn sample() -> Stamp {
         Stamp {
-            v: 1, sha: "abcdef1234567890".into(), version: "0.5.0".into(), files_url: "https://github.com/o/r/pull/7/files".into(), files: 4, changed_lines: 1326, mechanical_lines: 218, test_lines: 300, skim: vec!["Cargo.lock".into()], large: vec![],
+            v: 1, sha: "abcdef1234567890".into(), version: "0.5.0".into(), files_url: "https://github.com/o/r/pull/7/files".into(), files: 4, changed_lines: 1326, mechanical_lines: 218, test_lines: 300, start: Some((Span { name: "run".into(), path: "src/a.rs".into(), start: 10, end: 10, old: false }, 3)), skim: vec!["Cargo.lock".into()], large: vec![],
             summary: Some("Adds a Decisions tab.".into()),
             groups: vec![
                 StampGroup { label: "Session detection".into(), risk: Some("medium".into()), note: Some("Check read-only sessions".into()),
@@ -1501,6 +1631,7 @@ mod tests {
             author_latest: None,
             learn_nothing: false,
             annotations: vec![Annotation { path: "src/c.rs".into(), line: 3, title: "`foo` was removed".into(), message: "still called here".into(), in_diff: false }],
+            left_out: 0,
         }
     }
 
@@ -1517,6 +1648,13 @@ mod tests {
         assert_eq!(back.quiz[0].question, "What does `fit` drop -- first?");
         assert_eq!(back.sha, s.sha);
         assert!(c.contains("**perspica** · 2 changes to review, 1 worth a careful look · 218 of 1,326 changed lines are mechanical · 1 place may need updating"));
+        assert!(!c.contains("**Start with**"), "the groups are already in order");
+        let mut plain = sample();
+        plain.groups.clear();
+        let c2 = render(&plain, true);
+        let start = c2.lines().find(|l| l.starts_with("**Start with** ")).unwrap();
+        assert!(start.starts_with("**Start with** [`run`](https://github.com/o/r/pull/7/files#diff-"), "{start}");
+        assert!(start.ends_with("R10 \"src/a.rs\"). It leads to 3 more changed functions."), "{start}");
         assert!(c.contains("**Quiz required.**"));
         let top = c.lines().find(|l| l.starts_with("**Quiz required.**")).unwrap();
         assert!(top.contains("reply to this pull request with `/quiz` and your answers, like `/quiz 1a 2b`"), "the ask says how: {top}");
@@ -1555,12 +1693,14 @@ mod tests {
             "version": "0", "files": [], "results": [], "cross_file": serde_json::to_value(perspica_core::cross_file::CrossFileManifest::default()).unwrap(),
             "source": { "label": "PR #1", "sessions": { "sessions": [], "requirements": [{ "id": "R1", "session": "s", "timestamp": "t", "text": prompt }] } },
             "intent_groups": [{ "label": "Decisions tab", "entry_ids": [1], "risk": "medium", "origin": "requested", "requirement": { "id": "R1", "quote": prompt } }],
-            "summary": "A summary.", "concerns": [],
+            "summary": "A summary. Tabs now only have the one that's clicked showing.", "concerns": ["R1 has no test.", "`open` is never closed."],
             "decisions": { "provider": "p", "model": "m", "saved_at": 0, "seconds": 0, "events": 1, "topics": [{ "id": "t1", "title": prompt, "summary": prompt, "decisions": [], "timeline": [], "open": [] }] },
         })).unwrap();
-        let c = comment(&stamp(&multi, &PostSettings::default(), Score::default(), "abc", ""), true);
-        assert!(c.contains("Decisions tab"));
+        let s = stamp(&multi, &PostSettings { concerns: true, ..Default::default() }, Score::default(), "abc", "");
+        let c = comment(&s, true);
+        assert!(c.contains("Decisions tab") && c.contains("A summary.") && c.contains("is never closed"));
         assert!(!c.contains("clicked showing") && !c.contains("requested") && !c.contains("R1"), "{c}");
+        assert_eq!(s.left_out, 2, "the quoting sentence and the concern naming R1");
     }
 
     #[test]
@@ -1718,9 +1858,15 @@ mod tests {
         let own = Stamp { sha: "h".into(), files: 3, changed_lines: 40, mechanical_lines: 12, ..Default::default() };
         let c = check_run(None, "h", &[], Some(&own), 7, RepoRules::default()).unwrap();
         assert_eq!(c.conclusion, Some("success"), "a required check that only informs mustn't block");
-        assert_eq!(c.title, "3 files changed · 12 of 40 changed lines are mechanical");
+        assert_eq!(c.title, "Nothing to flag · 3 files changed · 12 of 40 changed lines are mechanical");
+        assert!(c.summary.contains("Nothing to flag."));
         assert!(c.summary.contains("perspica --pr 7 --post"));
         assert!(c.summary.contains("3 files changed. 12 of 40 changed lines are mechanical (formatting, renames, moved code), and 0 are tests."), "{}", c.summary);
+
+        let flagged = Stamp { annotations: vec![Annotation { path: "b.rs".into(), line: 9, ..Default::default() }; 2], ..own };
+        let c = check_run(None, "h", &[], Some(&flagged), 7, RepoRules::default()).unwrap();
+        assert_eq!(c.title, "2 places may need updating · 3 files changed · 12 of 40 changed lines are mechanical");
+        assert!(!c.summary.contains("Nothing to flag"));
     }
 
     #[test]
@@ -1811,11 +1957,34 @@ mod tests {
     }
 
     #[test]
+    fn forks_are_left_to_the_relay() {
+        let pr = |head: serde_json::Value| serde_json::json!({ "number": 3, "head": { "repo": head } });
+        assert!(!from_fork(&pr(serde_json::json!({ "full_name": "Owner/Repo" })), "owner/repo"));
+        assert!(from_fork(&pr(serde_json::json!({ "full_name": "someone/repo" })), "owner/repo"));
+        assert!(from_fork(&pr(serde_json::Value::Null), "owner/repo"), "a deleted fork");
+        let head = |sha: &str, repo: &str, branch: &str| serde_json::json!({ "sha": sha, "ref": branch, "repo": { "full_name": repo } });
+        let prs = vec![
+            serde_json::json!({ "number": 9, "head": head("new", "someone/repo", "fix") }),
+            serde_json::json!({ "number": 4, "head": head("old", "other/repo", "main") }),
+        ];
+        assert_eq!(pick_relayed(&prs, "old", Some("owner/repo"), Some("main")), Some(4), "a review's run names this repo as the head");
+        assert_eq!(pick_relayed(&prs, "gone", Some("someone/repo"), Some("fix")), Some(9), "the branch moved on since the run");
+        assert_eq!(pick_relayed(&prs, "gone", Some("owner/repo"), Some("fix")), None);
+        assert_eq!(pick_relayed(&[], "old", None, None), None);
+    }
+
+    #[test]
     fn the_workflow_pins_this_version() {
         let v = env!("CARGO_PKG_VERSION");
         let w = workflow(false);
         assert!(w.contains(&format!("uses: sshah03/perspica@v{v}")));
-        assert!(w.contains("pull_request_target") && w.contains("pull_request_review:"));
+        // GitHub blocks pull_request_target on public repos by default, so a run would fail before it starts.
+        assert!(w.contains("  pull_request:\n") && !w.contains("pull_request_target") && w.contains("pull_request_review:"));
+        let f = fork_workflow(false);
+        assert!(f.contains(&format!("uses: sshah03/perspica@v{v}")) && f.contains("workflows: [perspica]") && w.contains("\nname: perspica\n"),
+            "perspica-fork.yml follows perspica.yml by its name");
+        assert!(f.contains("statuses: write") && f.contains("checks: write"));
+        assert!(!requires_author_quiz(&f) && requires_author_quiz(&fork_workflow(true)));
         assert!(w.contains("pull-requests: write"), "the Action replies to quiz answers on the pull request");
         assert!(w.contains("statuses: write"), "the gate is a commit status");
         assert_eq!(status_description(&"x".repeat(200)).chars().count(), 140);
@@ -1832,5 +2001,8 @@ mod tests {
         assert!(a.contains("github.event.action == 'created' && github.event.comment.user.type != 'Bot'"), "edits and the bot's own replies get no 👀");
         assert!(a.contains("PERSPICA_REQUIRE_AUTHOR_QUIZ: ${{ inputs.require-author-quiz }}"));
         assert!(!a.contains("ref: ${{ github.event.pull_request.head"), "never checks out the PR's code as the workspace");
+        // So do the workflows in the docs that people can copy.
+        let docs = include_str!("../../../docs/github.md");
+        assert_eq!(docs.matches(&format!("uses: sshah03/perspica@v{v}")).count(), 2, "the workflows in docs/github.md name this release");
     }
 }

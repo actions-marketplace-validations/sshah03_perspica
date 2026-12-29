@@ -1007,6 +1007,38 @@ mod tests {
     }
 
     #[test]
+    fn test_csharp_file_scoped_namespaces_and_directives() {
+        // A file-scoped namespace holds the declarations after it.
+        let src = "namespace Acme.Tools;\n\nusing System;\n\npublic class Greeter\n{\n    public string Greet(string who) => who;\n}\n";
+        let lang = languages::get_language_support(Language::CSharp);
+        let tree = parser::parse(src, &*lang).unwrap();
+        let names: Vec<String> = tree.items.iter().filter_map(|i| i.name().map(str::to_string)).collect();
+        assert_eq!(names, ["System", "Greeter"], "{names:?}");
+        // Directives on their own lines aren't items. The code of an inactive `#else` branch is.
+        let src = "#region License\n// MIT\n#endregion\n#nullable disable\nusing System;\n#if NET8\nusing System.Linq;\n#else\nusing Old;\n#endif\n\
+            #pragma warning disable SA1302\nnamespace A\n{\n#if X\n    class B { void F() {} }\n#endif\n}\n";
+        let tree = parser::parse(src, &*lang).unwrap();
+        let items: Vec<String> = tree.items.iter().map(|i| i.name().map(str::to_string).unwrap_or_else(|| format!("line {}", i.span().start_line))).collect();
+        assert_eq!(items, ["System", "System.Linq", "line 8", "B"], "{items:?}");
+        // An `#if` in the middle of an expression, as in libraries built for several frameworks,
+        // leaves the class and its methods whole.
+        let src = "#region License\n// MIT\n#endregion\n\nusing System;\n#if HAVE_LINQ\nusing System.Linq;\n#endif\n\nnamespace Acme\n{\n    internal class Reader\n    {\n\
+            private bool Check(Type? objectType, Type specifiedType)\n        {\n            if (objectType != null\n#if HAVE_DYNAMIC\n                && objectType != typeof(object)\n#endif\n\
+                            && !objectType.IsAssignableFrom(specifiedType))\n            {\n                return false;\n            }\n            return true;\n        }\n\n\
+            private void Read()\n        {\n            var (a, b) = (1, 2);\n        }\n    }\n}\n";
+        // Older grammars lost whole files of Newtonsoft.Json to this.
+        let mut ts = tree_sitter::Parser::new();
+        ts.set_language(&lang.tree_sitter_language()).unwrap();
+        assert!(!ts.parse(src, None).unwrap().root_node().has_error(), "the grammar can't parse `#if` inside an expression");
+        let tree = parser::parse(src, &*lang).unwrap();
+        let class = tree.items.iter().find_map(|i| match i { parser::SemanticItem::Class { name, methods, .. } => Some((name, methods)), _ => None });
+        let (name, methods) = class.unwrap_or_else(|| panic!("{:?}", tree.items));
+        assert_eq!(name, "Reader");
+        let methods: Vec<&str> = methods.iter().filter_map(|m| m.name()).collect();
+        assert_eq!(methods, ["Check", "Read"]);
+    }
+
+    #[test]
     fn test_kotlin_items() {
         let src = "package acme.tools\n\nimport kotlin.math.max\nimport acme.util.*\n\ntypealias Handler = (Int) -> Unit\n\ndata class Point(val x: Int, val y: Int = 0)\n\nclass Greeter(private val name: String) {\n    val count: Int = 0\n    fun greet(who: String, times: Int = 1, vararg extra: String): String = who\n    companion object {\n        fun create(): Greeter = Greeter(\"x\")\n    }\n    enum class Mode { QUIET, LOUD }\n}\n\nprivate fun String.shout(n: Int): String = this\nval answer = 42\n";
         let lang = languages::get_language_support(Language::Kotlin);
@@ -1205,6 +1237,39 @@ mod tests {
         // A short name, settled by `self.`; a function passed by name.
         assert_eq!(callers("A::b"), vec!["A::run"]);
         assert_eq!(callers("helper"), vec!["A::run"]);
+    }
+
+    #[test]
+    fn test_methods_of_an_added_class_join_the_reading_order() {
+        let old = "export function run() { return 0; }\n";
+        let new = "class Config {\n    static load() {\n        return 1;\n    }\n    static save() {\n        return 2;\n    }\n}\n\n\
+            export function run() {\n    return Config.load();\n}\n";
+        let files = vec![cross_file::FileChange::new("a.ts", old, new, Language::TypeScript)];
+        let result = analyze_multi(&files).unwrap();
+        let order = &result.cross_file.reading_order;
+        let step = |name: &str| order.iter().find(|s| s.name == name);
+        // The call shows under its caller, and carries the class's entry.
+        let load = step("Config.load").unwrap_or_else(|| panic!("{order:?}"));
+        assert_eq!(load.called_by, vec!["run"], "{order:?}");
+        assert_eq!(load.entry_ids, step("Config").unwrap().entry_ids);
+        assert_eq!(step("run").unwrap().calls, vec!["Config.load"]);
+        // A method nothing changed calls is left to the class's own step.
+        assert!(step("Config.save").is_none(), "{order:?}");
+    }
+
+    #[test]
+    fn test_tests_reach_a_new_class_through_its_constructor() {
+        let src = "export class Cache {\n    constructor() {\n        this.items = [];\n    }\n    get(k) {\n        return this.items[k];\n    }\n}\n";
+        let test = "import { Cache } from './cache';\n\ntest('starts empty', () => {\n    expect(new Cache()).toBeTruthy();\n});\n";
+        let files = vec![
+            cross_file::FileChange::new("src/cache.ts", "", src, Language::TypeScript),
+            cross_file::FileChange::new("src/cache.test.ts", "", test, Language::TypeScript),
+        ];
+        let result = analyze_multi(&files).unwrap();
+        let reach = |name: &str| result.cross_file.test_reach.iter().find(|t| t.name == name).map(|t| t.via.clone());
+        // `new Cache()` runs the constructor, but not `get`.
+        assert_eq!(reach("Cache.constructor").as_deref().and_then(|v| v.last()).map(String::as_str), Some("Cache.constructor"), "{:?}", result.cross_file.test_reach);
+        assert_eq!(reach("Cache.get"), Some(vec![]), "{:?}", result.cross_file.test_reach);
     }
 
     #[test]

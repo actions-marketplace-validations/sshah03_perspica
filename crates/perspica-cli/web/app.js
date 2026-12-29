@@ -18,15 +18,16 @@ const S = {
     wrap: store.get('wrap', false),
     tab: 'outline',        // sidebar tab: 'outline' (maps the current review order) | 'changes' (flat index)
     overviewCollapsed: store.get('overviewCollapsed', false),
+    checkShut: store.get('checkShut', {}),
     onlyUnviewed: false,   // sidebar shows only what isn't marked viewed
-    viewed: {},            // path → signature (persisted per source)
-    groupsReviewed: {},    // group key → true (persisted per source)
+    progress: { v: {}, done: {}, checked: {} }, // what's been reviewed (see Progress), saved per review
     expandedNoise: new Set(), // "fi:hi" hunks the user opened despite hideNoise
     collapsedSections: new Set(),
+    last: null,            // the review finished before this one ({at, hunks, lines}), when there's something new
+    sinceOn: false,        // show only what's new since then
+    focus: null,           // the only sections shown ({keys, label}), or null for all
     currentHunk: -1,
     running: false,
-    checked: {},
-    changedSinceViewed: {}, // path → true: marked viewed earlier, changed since (persisted per source)           // "check before merging" items marked done (persisted per source)
     checkOpen: false,
     askedOpen: false,
     area: 'review',        // 'review' (the diff) | 'learn' (concepts behind it) | 'decisions' (how it was decided)
@@ -52,6 +53,7 @@ function scrollBehavior() { return instantScroll || document.visibilityState ===
 let entryHunks = new Map();   // entry id → [{fi, hi}]
 let testIds = new Set();      // entry ids that are changes to test code
 let fileByPath = new Map();   // path → fi
+let moves = [];               // code that moved, with where from and to (see indexMoves)
 let groups = [];              // review groups for "By intent" / "Reading order"
 let hunkGroup = new Map();    // "fi:hi" → group index
 let order = [];               // display order of hunk keys (for j/k)
@@ -109,22 +111,10 @@ async function init() {
         return;
     }
     const key = sourceKey();
-    S.viewed = store.get('viewed:' + key, {});
-    S.groupsReviewed = store.get('groups:' + key, {});
-    S.checked = store.get('checked:' + key, {});
-    S.changedSinceViewed = store.get('changed:' + key, {});
     S.quiz = store.get('quiz:' + key, {});
+    mergeSavedQuiz(S.data.quiz_answers || []);
     derive();
-    // Drop "viewed" marks for files whose diff changed since they were marked.
-    for (const [path, sig] of Object.entries(S.viewed)) {
-        const fi = fileByPath.get(path);
-        if (fi === undefined || fileSignature(fi) !== sig) {
-            delete S.viewed[path];
-            if (fi !== undefined) S.changedSinceViewed[path] = true;
-        }
-    }
-    store.set('viewed:' + key, S.viewed);
-    store.set('changed:' + key, S.changedSinceViewed);
+    loadProgress();
     // A link or reload names the view and the change to show (see syncUrl).
     const hash = new URLSearchParams(location.hash.slice(1));
     if (['files', 'intent', 'flow'].includes(hash.get('view'))) { S.mode = hash.get('view'); buildGroups(); }
@@ -132,11 +122,9 @@ async function init() {
     if (!S.mode) { S.mode = hasLlmGroups() ? 'intent' : hasFlow() ? 'flow' : 'intent'; buildGroups(); }
     if (grouped() && !groups.length) { S.mode = 'files'; buildGroups(); }
 
-    // Large diffs: start with generated/binary files collapsed.
-    S.data.files.forEach((f, fi) => {
-        const r = S.data.results[fi];
-        if (f.binary || r.review.generated || S.viewed[f.new_path]) S.collapsedSections.add('f' + fi);
-    });
+    foldSections();
+    S.sinceOn = !!S.last;
+    S.focus = sinceFocus();
 
     renderHeader();
     renderOverview();
@@ -145,13 +133,12 @@ async function init() {
     setupListeners();
     setupSidebarResize();
     restoreFromUrl(hash.get('at'));
+    if (typeof setupPreview === 'function') setupPreview(); else document.querySelectorAll('#app-mode, #preview-tabs').forEach(el => el.remove());
     if (!S.static) loadPr();
+    watchForChanges();
+    if (!S.static && hash.get('area') === 'preview') { B.view = hash.get('view') || 'checks'; setArea('preview'); }
     if (hash.get('area') === 'learn') { S.concept = hash.get('concept'); setArea('learn'); }
     if (hash.get('area') === 'decisions') { S.topic = hash.get('topic'); setArea('decisions'); }
-    // Highlight.js loads deferred; re-render visible code once it arrives.
-    if (typeof hljs === 'undefined') {
-        window.addEventListener('load', () => { if (typeof hljs !== 'undefined') { hlCache.clear(); renderMain(true); } }, { once: true });
-    }
 }
 
 /** `at=path:line`: go to the change there. */
@@ -162,6 +149,11 @@ function restoreFromUrl(at) {
     if (fi === undefined) return;
     let hi = findHunkAt(fi, +m[2], 'new');
     if (hi < 0) hi = findHunkAt(fi, +m[2], 'old');
+    // The lines may have moved since: take the change nearest to it.
+    if (hi < 0) {
+        const away = h => Math.abs((h.new_range.start || h.old_range.start) - m[2]);
+        hi = S.data.results[fi].hunks.reduce((best, h, i, all) => best < 0 || away(h) < away(all[best]) ? i : best, -1);
+    }
     if (hi < 0) return;
     instantScroll = true;
     try { revealHunk(fi, hi, null, false); } finally { instantScroll = false; }
@@ -177,7 +169,7 @@ function syncUrl() {
         const k = order[S.currentHunk];
         let hash = `view=${S.mode}`;
         if (S.area !== 'review') {
-            hash = S.area === 'learn' ? 'area=learn' + (currentConcept() ? `&concept=${currentConcept().id}` : '')
+            hash = S.area === 'preview' ? 'area=preview' + (B.view === 'checks' ? '' : `&view=${B.view}`) : S.area === 'learn' ? 'area=learn' + (currentConcept() ? `&concept=${currentConcept().id}` : '')
                 : 'area=decisions' + (currentTopic() ? `&topic=${currentTopic().id}` : '');
             if (location.hash.slice(1) !== hash) history.replaceState(null, '', '#' + hash);
             return;
@@ -231,6 +223,7 @@ function derive() {
         for (const x of m.formatting_only) base('formatting', x.id, x.description, x.location);
     });
     const cf = d.cross_file || {};
+    indexMoves();
     for (const x of cf.moves || []) {
         const t = at(x.to_location);
         let text = `${x.name}: ${shortPath(x.from_file)} → ${shortPath(x.to_file)}`;
@@ -424,6 +417,7 @@ function renderHeader() {
         if (b.dataset.mode === 'flow') b.classList.toggle('hidden', !hasFlow());
     });
     document.querySelectorAll('#area-toggle [data-area]').forEach(b => { b.classList.toggle('active', b.dataset.area === S.area); b.setAttribute('aria-selected', String(b.dataset.area === S.area)); });
+    document.querySelectorAll('#app-mode [data-app]').forEach(b => b.setAttribute('aria-pressed', String((b.dataset.app === 'preview') === (S.area === 'preview'))));
     const lp = learnProgress();
     const badge = document.getElementById('learn-badge');
     const writing = Object.keys(S.learnBusy).length > 0;
@@ -458,14 +452,24 @@ function hasFlow() { return (S.data.cross_file?.reading_order || []).filter(s =>
 function hasLlmGroups() { return Array.isArray(S.data.intent_groups) && S.data.intent_groups.length > 0; }
 
 /** Progress in the unit of the current view: files by file, sections otherwise. */
-function renderProgress() {
-    const bySection = grouped() && groups.length;
+function progress() {
+    const bySection = !!(grouped() && groups.length);
     const total = bySection ? groups.length : S.data.files.length;
-    const done = bySection ? groups.filter(g => S.groupsReviewed[g.key]).length : S.data.files.filter(f => S.viewed[f.new_path]).length;
+    const kind = bySection ? 'g' : 'f';
+    const done = Array.from({ length: total }, (_, i) => isViewed(kind, i)).filter(Boolean).length;
+    return { bySection, total, done };
+}
+
+function renderProgress() {
+    const { bySection, total, done } = progress();
     const el = document.getElementById('review-progress');
     el.textContent = `${done}/${total}`;
     el.title = `${done} of ${total} ${bySection ? 'section' : 'file'}${pl(total)} marked as viewed (v)`;
     el.classList.toggle('done', done === total && total > 0);
+    const what = `${bySection ? 'section' : 'file'}${pl(total)}`;
+    document.getElementById('review-end').innerHTML = !total ? '' : done < total
+        ? `<span>${done} of ${total} ${what} viewed</span><button class="plain-btn" data-action="finish-review" title="Mark the rest as viewed. Next time, only what's new is shown">Finish review</button>`
+        : '<span><span class="ok-mark">✓</span> All viewed. When this is updated, you\'ll see only what\'s new.</span>';
 }
 
 function totals() {
@@ -485,8 +489,6 @@ function renderOverview() {
     el.classList.toggle('collapsed', S.overviewCollapsed);
     const t = totals();
     const review = Math.max(0, t.changed - t.mech - t.tests);
-    const pct = t.changed ? Math.round(t.mech * 100 / t.changed) : 0;
-    const tpct = t.changed ? Math.round(t.tests * 100 / t.changed) : 0;
     const cap = d.capabilities || {};
 
     // Summary: the model's, or a plain count. Its source goes in the section label.
@@ -495,7 +497,7 @@ function renderOverview() {
         ? `<p class="ov-summary analyzing"><span class="progress-line" aria-hidden="true"></span>Analyzing with ${esc(modelLabel(run.model))}${run.provider ? ` via ${esc(run.provider)}` : ''}${run.estimate ? `, ${esc(run.estimate.replace('≈', 'about'))}` : ''}. Keep reading; the summary and intent groups appear here when it's done.</p>`
         : d.summary
         ? `<p class="ov-summary">${richText(d.summary)}</p>`
-        : `<p class="ov-summary muted">${d.files.length} file${pl(d.files.length)} changed. ${review ? `<b>${review}</b> line${pl(review)} carry real changes` : 'No behavior-bearing changes detected'}${t.mech ? `; ${t.mech} are mechanical` : ''}.</p>`;
+        : '';
     let source = '';
     if (d.llm_error) source = `<span class="error">analysis failed: ${esc(truncate(d.llm_error, 160))}</span>`;
     else if (hasLlmGroups()) source = `${esc(modelLabel(d.llm_model))}${d.llm_saved_at ? ` · ${esc(ago(d.llm_saved_at))}` : ''}`;
@@ -504,32 +506,142 @@ function renderOverview() {
         cta = `<div class="ov-cta"><button class="link-btn" data-action="analyze">Analyze…</button> for a written summary, intent groups and risk${cap.llm ? '' : ' (with an LLM: a one-time setup)'}.</div>`;
     }
 
-    // Stats live in the header row: useful open or collapsed.
-    const stats = t.changed ? `<span class="ov-stats" title="${review} lines to review · ${t.tests} test lines · ${t.mech} mechanical">
-        <span class="focus-bar" aria-hidden="true"><span class="review" style="width:${100 - pct - tpct}%"></span><span class="tests" style="width:${tpct}%"></span><span class="mech" style="width:${pct}%"></span></span>
-        <span><b>${review}</b> to review</span>
-        ${t.tests ? `<span><b>${t.tests}</b> test${pl(t.tests)}</span>` : ''}
-        ${t.mech ? `<span><b>${t.mech}</b> mechanical</span>` : ''}
-        ${testReachStat()}
-    </span>` : '';
+    // How much of it needs reading.
+    const stats = t.changed ? `<section class="focus">
+        <div class="focus-bar" aria-hidden="true">${review ? `<span class="review" style="flex:${review}"></span>` : ''}${t.tests ? `<span class="tests" style="flex:${t.tests}"></span>` : ''}${t.mech ? `<span class="mech" style="flex:${t.mech}"></span>` : ''}</div>
+        <div class="focus-legend">
+            <span><span class="dot review"></span><b>${review}</b> line${pl(review)} to review</span>
+            ${t.tests ? `<span><span class="dot tests"></span><b>${t.tests}</b> in tests</span>` : ''}
+            ${t.mech ? `<span title="Formatting, comments, renames and unchanged moves"><span class="dot mech"></span><b>${t.mech}</b> mechanical</span>` : ''}
+            ${testReachStat()}
+        </div>
+    </section>` : '';
     const open = checkCount();
+    const src = d.source || {};
+    const where = src.pr_title ? [src.repo, src.label].filter(Boolean).join(' ') : [src.repo, src.title && src.label].filter(Boolean).join(' ');
+    const link = src.pr_title ? src.pr_url : src.repo_url;
     el.innerHTML = `
-        <div class="ov-head" data-action="toggle-overview">
-            <span class="chev">▼</span><h2>Overview</h2>
-            <span class="ov-files">${d.files.length} file${pl(d.files.length)} · <span class="add">+${t.add}</span> <span class="del">−${t.del}</span></span>
-            ${stats}
-            ${open ? `<span class="quick-open">${open} to check</span>` : ''}
+        <div class="ov-head" data-action="toggle-overview" title="Show or hide the overview"><h2>${richText(reviewTitle(), false)}</h2><span class="chev">▼</span></div>
+        <div class="ov-meta">
+            ${where ? (link ? `<a href="${esc(link)}" target="_blank" rel="noopener">${esc(where)}</a>` : `<span>${esc(where)}</span>`) : ''}
+            <span>${d.files.length} file${pl(d.files.length)}</span>
+            <span><span class="add">+${t.add}</span> <span class="del">−${t.del}</span></span>
+            ${open ? `<span class="quick-open">${open} to check before merging</span>` : ''}
         </div>
         <div class="ov-body">
             <div class="ov-main">
-                <section>
-                    <div class="ov-label">Summary${source ? ` <span class="muted">· ${source}</span>` : ''}${hasLlmGroups() && S.mode !== 'intent' ? ` <button class="link-btn label-link" data-action="mode-intent">Review by intent</button>` : ''}</div>
+                ${summary || source || cta ? `<section>
+                    ${source || (hasLlmGroups() && S.mode !== 'intent') ? `<div class="ov-label">Summary${source ? ` <span class="muted">${source}</span>` : ''}${hasLlmGroups() && S.mode !== 'intent' ? ` <button class="link-btn label-link" data-action="mode-intent">Review by intent</button>` : ''}</div>` : ''}
                     ${summary}${cta}
-                </section>
+                </section>` : ''}
+                ${stats}
                 ${renderAskedFor()}
             </div>
             <aside class="ov-side">${renderCheck()}</aside>
         </div>`;
+    // The header repeats the title once this one scrolls away.
+    titleObserver?.disconnect();
+    titleObserver = new IntersectionObserver(es => document.body.classList.toggle('title-shown', es[es.length - 1].isIntersecting), { rootMargin: '-84px 0px 0px' });
+    titleObserver.observe(el.querySelector('h2'));
+}
+let titleObserver = null;
+
+/** A finding whose code isn't in the diff. There's nowhere to jump to, so show the code itself. */
+function showFinding(id) {
+    const e = E.get(id), x = checkItems().facts.find(x => x.id === id);
+    if (!e || !x) return;
+    const sites = e.sites?.length ? e.sites.map(s => ({ path: s.file, line: s.line, code: s.text })) : [{ path: x.path, line: x.line, code: x.code }];
+    const actions = [{ label: 'Close' }];
+    if (!S.progress.checked[x.key]) actions.push({ label: 'Mark as checked', onClick: () => {
+        setChecked(x.key, true, [...document.querySelectorAll('[data-check]')].find(b => b.dataset.check === x.key));
+    } });
+    if (e.kind === 'call_sites' && entryHunks.get(id)?.length) actions.push({ label: 'Go to the change', primary: true, onClick: () => jumpToEntry(id) });
+    showDialog({
+        title: x.label,
+        body: `<p>${richText(x.text, false)}</p>
+            <ul class="finding-sites">${sites.map(s => `<li><span class="where">${esc(s.path)}:${s.line}</span>${s.code ? `<code>${esc(s.code.trim())}</code>` : ''}</li>`).join('')}</ul>
+            <p class="muted">${sites.length === 1 ? 'This line isn\'t in the diff, so check it in your editor.' : 'Some of these lines aren\'t in the diff, so check them in your editor.'}</p>`,
+        actions,
+    });
+}
+
+// --- Flows ---
+/** Each entry point with the changed functions it leads to. */
+function flows() {
+    const reach = new Map((S.data.cross_file?.test_reach || []).map(t => [t.file + '\0' + t.name, t.via.length > 0]));
+    const out = [];
+    for (const s of S.data.cross_file?.reading_order || []) {
+        if (s.kind !== 'function') continue;
+        if (s.depth === 0) out.push({ entry: s, steps: [], reached: 0 });
+        const f = out[out.length - 1];
+        // One listed under an earlier entry point counts there.
+        if (!f || s.repeat) continue;
+        f.steps.push(s);
+        if (reach.get(s.file + '\0' + s.name)) f.reached++;
+    }
+    return out.filter(f => f.steps.length);
+}
+const testsChanged = () => S.data.results.some(r => r.review.test_lines > 0);
+function flowFacts(f) {
+    const n = f.steps.length;
+    return `${n} function${pl(n)}${testsChanged() ? `, tests reach ${f.reached === n ? (n === 1 ? 'it' : 'all') : f.reached || 'none'}` : ''}`;
+}
+
+function focusFlow(i) {
+    const f = flows()[i];
+    if (S.mode !== 'flow') setMode('flow');
+    const keys = groups.flatMap((g, gi) => g.flow && f.steps.includes(g.flow) ? ['g' + gi] : []);
+    if (keys.length) setFocus(keys, `${f.entry.name} and what it calls`);
+}
+
+// --- Findings as a prompt ---
+/** One finding, with every place it's at, for the agent that will look into it. */
+function promptItem(x) {
+    if (x.key.startsWith('c:')) return `- A model's note, not verified. ${x.text}`;
+    const e = [...E.values()].find(e => e.kind === x.kind && e.text === x.text && (e.path === x.path || e.sites?.[0]?.file === x.path));
+    const sites = e?.sites?.length ? e.sites.map(s => ({ path: s.file, line: s.line, code: s.text })) : [{ path: x.path, line: x.line, code: x.code }];
+    return `- ${x.label}. ${x.text}\n` + sites.map(s => `  ${s.path}:${s.line}${s.code ? `  ${s.code.trim()}` : ''}`).join('\n');
+}
+
+function showPrompt() {
+    const { facts, notes } = checkItems();
+    // Notes that quote the agent sessions stay here.
+    const ok = S.data.copyable_concerns && new Set(S.data.copyable_concerns);
+    const items = [...facts, ...notes.filter(x => !ok || ok.has(x.text))].filter(x => !S.progress.checked[x.key]);
+    const src = S.data.source || {};
+    const what = [src.repo, src.label].filter(Boolean).join(', ');
+    const intro = `I'm reviewing a change${what ? ` (${what})` : ''}. Look into each item below in the code. Fix the ones that are real problems. For the ones that aren't, tell me why.`;
+    const blocks = items.map(promptItem);
+    const kept = notes.length && ok ? notes.filter(x => !ok.has(x.text)).length : 0;
+    showDialog({
+        title: 'Copy findings as a prompt',
+        body: `<p class="muted">For Claude Code, Codex or another agent. Nothing is sent from here.${kept ? ` ${kept} note${pl(kept)} that quote${kept === 1 ? 's' : ''} your agent sessions ${kept === 1 ? 'is' : 'are'} left out.` : ''}</p>
+            <div class="prompt-items">${items.map((x, i) => `<label class="check"><input type="checkbox" data-prompt="${i}" checked><span>${richText(x.text, false)}</span></label>`).join('')}</div>
+            <textarea id="prompt-text" aria-label="Prompt" spellcheck="false"></textarea>`,
+        actions: [{ label: 'Close' }, { label: 'Copy', primary: true, onClick: async () => {
+            try { await navigator.clipboard.writeText(document.getElementById('prompt-text').value); toast('Copied.'); } catch { toast('Clipboard unavailable'); }
+        } }],
+    });
+    const box = document.getElementById('prompt-text');
+    box.value = [intro, ...blocks].join('\n\n');
+    // Adding or leaving out an item keeps what was typed around it.
+    document.getElementById('dialog-body').onchange = e => {
+        const i = e.target.dataset?.prompt;
+        if (i === undefined) return;
+        const block = '\n\n' + blocks[i];
+        box.value = e.target.checked ? box.value.trimEnd() + block : box.value.replace(block, () => '');
+    };
+}
+
+/** The PR's title, or what's being compared when there isn't one. */
+function reviewTitle() {
+    const d = S.data, label = d.source?.label || '';
+    if (d.source?.pr_title || d.source?.title) return d.source.pr_title || d.source.title;
+    const range = label.match(/^(\S+?)\.{2,3}(\S+)$/);
+    if (range) return `Changes from ${range[1]} to ${range[2]}`;
+    if (/^(staged changes|working tree)/.test(label)) return label[0].toUpperCase() + label.slice(1);
+    if (label) return label;
+    return d.files.length === 1 ? d.files[0].new_path : `${d.files.length} files compared`;
 }
 
 /** "Tests reach 17/26 changed functions"; hover for the ones they miss. */
@@ -576,61 +688,68 @@ function checkItems() {
         const more = site && e.sites.length > 1 ? ` +${e.sites.length - 1} more` : '';
         const code = site ? site.text : e.code;
         const label = e.kind === 'broken' ? 'Stale reference' : e.kind === 'call_sites' ? 'Call not updated' : e.kind === 'swapped' ? 'Import source changed' : 'Now unused';
-        facts.push({ key: `e:${e.kind}:${e.text}`, ic: KIND[e.kind].ic, kind: e.kind, label, text: e.text, path, line, more, code, notInDiff: e.inDiff === false || site?.in_diff === false });
+        facts.push({ id: e.id, key: `e:${e.kind}:${path || ''}:${e.text}`, oldKey: `e:${e.kind}:${e.text}`, ic: KIND[e.kind].ic, kind: e.kind, label, text: e.text, path, line, more, code, notInDiff: e.inDiff === false || site?.in_diff === false });
     }
     (d.concerns || []).forEach(c => notes.push({ key: 'c:' + c, text: c }));
     return { facts, notes };
 }
 function checkCount() {
     const { facts, notes } = checkItems();
-    return [...facts, ...notes].filter(x => !S.checked[x.key]).length;
+    return [...facts, ...notes].filter(x => !S.progress.checked[x.key]).length + previewOpenItems().length;
 }
 
+const previewOpenItems = () => S.static || typeof previewBad !== 'function' ? [] : previewBad();
 function renderCheck() {
     const { facts, notes } = checkItems();
-    const all = [...facts, ...notes];
-    const open = all.filter(x => !S.checked[x.key]).length;
+    const all = [...facts, ...notes], tried = previewOpenItems();
+    const open = checkCount();
     const haveModel = hasLlmGroups();
-    if (!all.length) {
+    if (!all.length && !tried.length) {
         return `<div class="check-card empty"><div class="ov-label">Before merging</div>
-            <div class="check-empty"><span class="ok-mark">✓</span> Nothing found: no stale references, missed call sites or unused code.${haveModel || S.static ? '' : ' Analyze… adds the model’s notes.'}</div></div>`;
+            <div class="check-empty"><span class="ok-mark">✓</span> No stale references, missed call sites or newly unused code. This doesn't check whether the change behaves correctly.${haveModel || S.static ? '' : ' Analyze… adds the model’s notes.'}</div></div>`;
     }
-    const byDone = (a, b) => (!!S.checked[a.key]) - (!!S.checked[b.key]);
-    const box = (x) => `<input type="checkbox" data-check="${esc(x.key)}"${S.checked[x.key] ? ' checked' : ''} title="Mark as checked" aria-label="Mark as checked">`;
-    const factRow = (x) => `<div class="check-row${S.checked[x.key] ? ' done' : ''}">${box(x)}
+    const byDone = (a, b) => (!!S.progress.checked[a.key]) - (!!S.progress.checked[b.key]);
+    const box = (x) => `<input type="checkbox" data-check="${esc(x.key)}"${S.progress.checked[x.key] ? ' checked' : ''} title="Mark as checked" aria-label="Mark as checked">`;
+    const factRow = (x) => `<div class="check-row${S.progress.checked[x.key] ? ' done' : ''}">${box(x)}
         <div class="check-body"><div class="check-text"><span class="ic k-${x.kind}">${x.ic}</span>${richText(x.text)}</div>
-            <div class="check-where">${locLink(x.path, x.line)}${x.more}${x.notInDiff ? ' · not in this diff' : ''}</div></div></div>`;
-    const noteRow = (x) => `<div class="check-row note${S.checked[x.key] ? ' done' : ''}">${box(x)}<div class="check-body"><div class="check-text">${richText(x.text)}</div></div></div>`;
+            <div class="check-where">${fileByPath.has(x.path) ? locLink(x.path, x.line) : `<button class="link-btn" data-finding="${x.id}">${esc(x.path)}:${x.line}</button>`}${x.more}${x.notInDiff ? ' · not in this diff' : ''}</div></div></div>`;
+    const noteRow = (x) => `<div class="check-row note${S.progress.checked[x.key] ? ' done' : ''}">${box(x)}<div class="check-body"><div class="check-text">${richText(x.text)}</div></div></div>`;
     const breaks = facts.filter(x => x.kind === 'broken' || x.kind === 'call_sites').sort(byDone);
     const behavior = facts.filter(x => x.kind === 'swapped').sort(byDone);
     const cleanup = facts.filter(x => x.kind === 'dead_code').sort(byDone);
     const sortedNotes = [...notes].sort(byDone);
     const NOTES_SHOWN = 2;
     const shownNotes = S.checkOpen ? sortedNotes : sortedNotes.slice(0, NOTES_SHOWN);
-    const group = (label, hint, rows, cls = '') => rows.length ? `<div class="check-group ${cls}"><div class="check-sub">${label} <span class="n">${rows.length}</span>${hint ? `<span class="hint">${hint}</span>` : ''}</div>` : '';
-    return `<div class="check-card">
-        <div class="ov-label">Before merging <span class="muted">· ${open ? `${open} open` : 'all checked'}</span></div>
-        ${group('Likely to break', 'found in the code', breaks)}${breaks.map(factRow).join('')}${breaks.length ? '</div>' : ''}
-        ${group('Behavior may change', 'same name, new source', behavior)}${behavior.map(factRow).join('')}${behavior.length ? '</div>' : ''}
-        ${group('Cleanup', 'left unused by this change', cleanup)}${cleanup.map(factRow).join('')}${cleanup.length ? '</div>' : ''}
-        ${group('Model notes', 'unverified', sortedNotes, 'notes')}${shownNotes.map(noteRow).join('')}
-            ${sortedNotes.length > NOTES_SHOWN ? `<button class="link-btn more" data-action="toggle-check">${S.checkOpen ? 'Show fewer' : `${sortedNotes.length - NOTES_SHOWN} more`}</button>` : ''}${sortedNotes.length ? '</div>' : ''}
+    const TRIED_SHOWN = 5;
+    const triedRow = (it) => `<div class="check-row"><div class="check-body"><button class="link-btn" data-b="goto" data-i="${it.i}">${esc(it.check.title)}</button>${{ broke: ' is broken', missing: ' was meant to change and didn\'t' }[it.flag] || ''}</div></div>`;
+    const shut = S.checkShut, chev = '<span class="chev"></span>';
+    const group = (key, label, hint, n, rows) => n ? `<div class="check-group${shut[key] ? ' shut' : ''}"><button class="check-sub" data-check-fold="${key}" aria-expanded="${!shut[key]}">${chev}${label} <span class="n">${n}</span><span class="hint">${hint}</span></button><div class="check-rows">${rows}</div></div>` : '';
+    const more = (label) => `<button class="link-btn more" data-action="toggle-check">${label}</button>`;
+    return `<div class="check-card${shut.all ? ' shut' : ''}">
+        <button class="ov-label" data-check-fold="all" aria-expanded="${!shut.all}">Before merging <span class="muted">· ${open ? `${open} open` : 'all checked'}</span>${chev}</button>
+        <div class="check-all">
+        ${group('preview', 'Different in Preview', 'both versions were run', tried.length, tried.slice(0, TRIED_SHOWN).map(triedRow).join('') + (tried.length > TRIED_SHOWN ? `<button class="link-btn more" data-b="checks">${tried.length - TRIED_SHOWN} more in Preview</button>` : ''))}
+        ${group('breaks', 'Likely to break', 'found in the code', breaks.length, breaks.map(factRow).join(''))}
+        ${group('behavior', 'Behavior may change', 'same name, new source', behavior.length, behavior.map(factRow).join(''))}
+        ${group('cleanup', 'Cleanup', 'left unused by this change', cleanup.length, cleanup.map(factRow).join(''))}
+        ${group('notes', 'Model notes', 'unverified', sortedNotes.length, shownNotes.map(noteRow).join('') + (sortedNotes.length > NOTES_SHOWN ? more(S.checkOpen ? 'Show fewer' : `${sortedNotes.length - NOTES_SHOWN} more`) : ''))}
+        ${all.some(x => !S.progress.checked[x.key]) ? '<button class="plain-btn as-prompt" data-action="copy-prompt">Copy as a prompt…</button>' : ''}
+        </div>
     </div>`;
 }
 
 function setChecked(key, on, input) {
-    if (on) S.checked[key] = true; else delete S.checked[key];
-    store.set('checked:' + sourceKey(), S.checked);
+    if (on) S.progress.checked[key] = true; else delete S.progress.checked[key];
+    saveProgress();
     const row = input?.closest('.check-row'), card = row?.closest('.check-card');
     if (!row) { renderOverview(); return; }
     // Update in place; re-sort once the pointer leaves, so rows don't move under it.
     row.classList.toggle('done', on);
-    const { facts, notes } = checkItems();
-    const open = [...facts, ...notes].filter(x => !S.checked[x.key]).length;
+    const open = checkCount();
     const label = card.querySelector('.ov-label .muted');
     if (label) label.textContent = `· ${open ? `${open} open` : 'all checked'}`;
     const quick = document.querySelector('#overview .quick-open');
-    if (quick) quick.textContent = open ? `${open} to check` : '';
+    if (quick) quick.textContent = open ? `${open} to check before merging` : '';
     if (!card.dataset.resort) {
         card.dataset.resort = '1';
         card.addEventListener('mouseleave', () => renderOverview(), { once: true });
@@ -647,23 +766,25 @@ function locLink(path, line) {
 // --- Sidebar ---
 function renderSidebar() {
     const el = document.getElementById('toc-content');
+    el.classList.remove('path');
+    if (S.area === 'preview') { el.innerHTML = previewListHtml(); return; }
     if (S.area === 'learn') { el.innerHTML = renderConceptList(); return; }
     if (S.area === 'decisions') { el.innerHTML = renderTopicList(); return; }
     document.querySelectorAll('.sidebar-tab').forEach(b => {
         b.classList.toggle('active', b.dataset.tab === S.tab);
-        if (b.dataset.tab === 'changes') b.innerHTML = `Changes<span class="count">${changeListCount()}</span>`;
     });
     const shows = sidebarShows();
+    el.classList.toggle('path', shows === 'groups');
     if (shows === 'changes') { el.innerHTML = renderChangeList(); }
     else {
         // The outline names what it maps, so it's never unclear why it changed.
-        const n = shows === 'files' ? S.data.files.length : groups.filter(g => !g.flow || !g.flow.repeat).length;
-        const unit = shows === 'files' ? 'file' : S.mode === 'flow' ? 'step' : 'group';
+        const { done, total } = progress();
+        const tip = shows === 'files' ? '' : S.mode === 'flow' ? 'Entry points first, then the changed functions they call.' : hasLlmGroups() ? 'What each set of changes is for, in the order to read them.' : '';
         const hint = shows === 'files' ? ''
-            : S.mode === 'flow' ? 'Entry points first, then the changed functions they call.'
-            : hasLlmGroups() ? 'What each set of changes is for, in the order to read them.'
+            : S.mode === 'flow' || hasLlmGroups() ? ''
             : 'Grouped by kind of change, most important first. <button class="link-btn" data-action="analyze">Analyze…</button> groups them by intent.';
-        const caption = `<div class="toc-caption"><div><b>${modeName()}</b> · ${n} ${unit}${pl(n)}</div>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
+        const caption = `<div class="toc-caption"${tip ? ` title="${tip}"` : ''}><div class="cap-row"><b>${modeName()}</b><span>${done} of ${total} viewed</span></div>
+            <div class="progress" role="progressbar" aria-label="Viewed" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}"><span style="width:${total ? done * 100 / total : 0}%"></span></div>${hint ? `<div class="hint">${hint}</div>` : ''}</div>`;
         el.innerHTML = caption + (shows === 'files' ? renderFileTree() : renderGroupList());
     }
     applyFilter(document.getElementById('toc-filter').value);
@@ -727,14 +848,14 @@ function renderFileTree() {
             const { add, del } = fileCounts(fi);
             const allMech = r.review.changed_lines > 0 && r.review.mechanical_lines === r.review.changed_lines;
             const tag = f.binary ? 'binary' : r.review.generated ? 'generated' : allMech ? 'noise' : !r.review.parsed ? 'plain' : '';
-            const viewed = !!S.viewed[f.new_path];
+            const viewed = viewState('f', fi) === 'on';
             const pad = 8 + depth * 14 + 12;
             html += `<div class="tree-row tree-file${viewed ? ' viewed' : ''}" data-fi="${fi}" style="padding-left:${pad}px" data-filter="${esc(f.new_path.toLowerCase())}" title="${esc(f.new_path)}">
-                <span class="status ${esc(f.status || 'M')}">${esc(f.status || 'M')}</span>
+                ${markHtml('f', fi)}
                 <span class="name">${esc(name)}</span>
                 ${tag ? `<span class="tag">${tag}</span>` : ''}
                 <span class="stats"><span class="a">+${add}</span><span class="d">−${del}</span></span>
-                <span class="viewed-mark">${viewed ? '✓' : ''}</span>
+                ${f.status && f.status !== 'M' ? `<span class="status ${esc(f.status)}" title="${{ A: 'Added', D: 'Deleted', R: 'Renamed', C: 'Copied', T: 'Type changed' }[f.status] || ''}">${esc(f.status)}</span>` : ''}
             </div>`;
         }
         return html;
@@ -745,11 +866,12 @@ function renderFileTree() {
 /** An entry's text with its owner type shrinking first: `Reader.readInt: body modified` keeps the method. */
 function entryLabel(e) {
     const text = String(e.text);
-    if (e.kind === 'dependency') return esc(text);
+    const whole = `<span class="rest">${esc(text)}</span>`;
+    if (e.kind === 'dependency') return whole;
     const colon = text.indexOf(': ');
     const name = colon > 0 ? text.slice(0, colon) : text;
     const i = Math.max(name.lastIndexOf('.'), name.lastIndexOf('::'));
-    if (i <= 0) return esc(text);
+    if (i <= 0) return whole;
     const sep = name[i] === ':' ? '::' : '.';
     return `<span class="owner">${esc(name.slice(0, i))}${sep}</span><span class="rest">${esc(text.slice(i + sep.length))}</span>`;
 }
@@ -757,15 +879,24 @@ function entryLabel(e) {
 /** `Owner.method` with the owner shrinking first, so long class names don't hide the method. */
 function flowLabel(label) {
     const i = Math.max(label.lastIndexOf('.'), label.lastIndexOf('::'));
-    if (i <= 0) return esc(label);
+    if (i <= 0) return `<span class="flow-method">${esc(label)}</span>`;
     const sep = label[i] === ':' ? '::' : '.';
     return `<span class="flow-owner">${esc(label.slice(0, i))}${sep}</span><span class="flow-method">${esc(label.slice(i + sep.length))}</span>`;
 }
 
+/** The ring that shows and sets whether a file or section is viewed. */
+function markHtml(kind, i) {
+    const state = viewState(kind, i), on = state === 'on';
+    const what = on ? 'Mark as not viewed' : state === 'part' ? 'Partly viewed. Mark the rest as viewed (v)' : 'Mark as viewed (v)';
+    return `<button class="mark${state === 'part' ? ' part' : ''}" data-mark="${kind}:${i}" aria-pressed="${on}" title="${what}" aria-label="${what}"></button>`;
+}
+
 function renderGroupList() {
     let html = '';
+    const allFlows = S.mode === 'flow' ? flows() : [];
+    const heads = new Map(allFlows.filter(f => f.steps.length > 1).map(f => [f.entry, f]));
     groups.forEach((g, gi) => {
-        const reviewed = !!S.groupsReviewed[g.key];
+        const reviewed = isViewed('g', gi);
         const hunks = groupHunks(gi);
         const st = lineStats(hunks);
         const entries = renderGroupEntries(g);
@@ -773,10 +904,12 @@ function renderGroupList() {
         const folded = g.mechanical || g.key.startsWith('flow:') || reviewed;
         html += `<div class="toc-group${reviewed ? ' reviewed' : ''}${folded ? ' collapsed' : ''}" data-gi="${gi}">
             <div class="toc-head" data-jump-group="${gi}" title="Go to this group">
-                <span class="chev" data-group-toggle title="Show entries">▼</span><span class="num">${gi + 1}</span>
+                ${markHtml('g', gi)}
                 <span class="title${g.flow ? ' flow-title' : ''}"${g.flow ? ` style="padding-left:${Math.min(g.flow.depth, 6) * 10}px" title="${esc(g.label)} · ${esc(g.flow.file)}"` : ''}>${g.flow ? `<span class="flow-name">${g.flow.depth ? '<span class="flow-depth">└ </span>' : ''}${flowLabel(g.label)}</span><span class="flow-file">${esc(baseName(g.flow.file))}</span>` : `<span class="t">${richText(g.label, false)}</span>`}${g.note && !g.flow ? `<span class="note" title="${esc(g.note)}">${richText(g.note, false)}</span>` : ''}</span>
+                ${heads.has(g.flow) ? `<button class="flow-n" data-flow="${allFlows.findIndex(f => f.entry === g.flow)}" title="Show only this flow: ${flowFacts(heads.get(g.flow))}">${heads.get(g.flow).steps.length} fns</button>` : ''}
                 ${riskHtml(g.risk)}${g.origin === 'autonomous' ? originChip(g) : ''}
-                <span class="n" title="+${st.add} −${st.del} lines">${g.ids.length || hunks.length}</span>
+                ${(g.ids.length || hunks.length) > 1 ? `<span class="n" title="+${st.add} −${st.del} lines">${g.ids.length || hunks.length}</span>` : ''}
+                <span class="chev${entries ? '' : ' none'}" data-group-toggle title="Show entries">▼</span>
             </div>
             <div class="toc-body">${entries}</div>
         </div>`;
@@ -816,11 +949,6 @@ function unclassifiedFiles() {
         }
     });
     return out;
-}
-
-function changeListCount() {
-    const u = unclassifiedFiles();
-    return E.size + Object.values(u).reduce((n, fs) => n + fs.length, 0);
 }
 
 function renderChangeList() {
@@ -899,12 +1027,14 @@ function renderMain(keepScroll) {
     sectionObserver = new IntersectionObserver((entries) => {
         for (const en of entries) if (en.isIntersecting) renderSectionBody(en.target.closest('.section'));
     }, { rootMargin: '1500px 0px' });
-    hunkObserver = new IntersectionObserver(onHunkVisible, { rootMargin: `-${88}px 0px -60% 0px` });
+    hunkObserver = new IntersectionObserver(onHunkVisible, { rootMargin: '-130px 0px -60% 0px' });
     const pending = [...container.querySelectorAll('.section-body[data-pending]')];
     pending.forEach(b => sectionObserver.observe(b));
     // Render the first sections now and the rest progressively in the background,
     // so in-page search (Ctrl+F) finds everything on normal-sized diffs. Very large
     // diffs stay lazy (rendered as they approach the viewport).
+    applyFocus();
+    renderProgress();
     const gen = ++renderGeneration;
     pending.slice(0, 4).forEach(b => renderSectionBody(b.closest('.section')));
     let budgetLines = BACKGROUND_RENDER_LINES;
@@ -927,7 +1057,7 @@ function renderMain(keepScroll) {
 
 function sectionShell(key, head, intro) {
     const collapsed = S.collapsedSections.has(key);
-    return `<section class="section${collapsed ? ' collapsed' : ''}${key[0] === 'f' && S.viewed[S.data.files[+key.slice(1)].new_path] ? ' viewed' : ''}" id="s-${key}" data-key="${key}">
+    return `<section class="section${collapsed ? ' collapsed' : ''}${isViewed(key[0], +key.slice(1)) ? ' viewed' : ''}" id="s-${key}" data-key="${key}">
         ${head}<div class="section-body" data-pending="1">${intro}<div class="placeholder">…</div></div></section>`;
 }
 
@@ -945,37 +1075,39 @@ function fileHeadHtml(fi) {
     else if (!r.review.parsed && f.language === 'Unknown') tags.push('<span class="tag" title="Not semantically analyzed">plain diff</span>');
     if (!r.review.generated && r.review.changed_lines && r.review.mechanical_lines === r.review.changed_lines) tags.push('<span class="tag mech">mechanical only</span>');
     else if (r.review.mechanical_lines) tags.push(`<span class="tag mech" title="Lines that are formatting, comments, renames or moves">${r.review.mechanical_lines} mechanical</span>`);
-    const viewed = !!S.viewed[f.new_path];
-    if (!viewed && S.changedSinceViewed[f.new_path]) tags.unshift('<span class="tag changed" title="You marked this file viewed; it has changed since">changed since viewed</span>');
+    const viewed = isViewed('f', fi);
+    if (changedSince('f', fi)) tags.unshift(CHANGED_TAG);
     return `<div class="section-head" data-section-toggle>
         <span class="chev">▼</span>
         <span class="path"><span class="dir">${esc(dir)}</span>${esc(f.new_path.slice(slash + 1))}</span>
         ${f.status === 'R' ? `<span class="from">← ${esc(f.old_path)}</span>` : ''}
         <button class="copy-btn" data-copy="${esc(f.new_path)}" title="Copy path" aria-label="Copy path">${IC.copy}</button>
         ${tags.join('')}
-        <span class="spacer"></span>
+        <span class="spacer"></span>${focusBtn('f' + fi)}
         <span class="stats"><span class="a">+${add}</span><span class="d">−${del}</span></span>
-        <label class="viewed-toggle" title="Mark as viewed (v)"><input type="checkbox" data-viewed="${fi}"${viewed ? ' checked' : ''}><span>Viewed</span></label>
+        <label class="viewed-toggle" title="Mark as viewed (v)"><input type="checkbox" data-viewed="f${fi}"${viewed ? ' checked' : ''}><span>Viewed</span></label>
     </div>`;
 }
 
+function focusBtn(key) { return `<button class="focus-btn" data-focus="${key}" title="Show only this (o)">Focus</button>`; }
+
 function groupHeadHtml(g, gi) {
-    const reviewed = !!S.groupsReviewed[g.key];
+    const reviewed = isViewed('g', gi);
     const st = lineStats(groupHunks(gi));
     const f = g.flow;
     const depth = f ? `<span class="flow-depth">${'  '.repeat(Math.min(f.depth, 8))}${f.depth ? '└ ' : ''}</span>` : '';
     let reach = '';
     if (f && g.anyTests && g.reach) {
         reach = g.reach.via.length
-            ? `<span class="reach ok" title="Reached by ${esc(g.reach.tests.map(t => t.name).join(', '))}: ${esc(g.reach.via.join(' → '))}">✓ tested</span>`
-            : `<span class="reach" title="No changed test calls this, directly or through the changed files">untested</span>`;
+            ? `<span class="reach ok" title="Reached by ${esc(g.reach.tests.map(t => t.name).join(', '))}: ${esc(g.reach.via.join(' → '))}">✓ reached by changed tests</span>`
+            : `<span class="reach" title="No changed test calls this, directly or through the changed files">no path from changed tests</span>`;
     }
     return `<div class="section-head group-head" data-section-toggle>
-        <span class="chev">▼</span><span class="num">${gi + 1}.</span>${depth}<span class="title">${richText(g.label, false)}</span>
-        ${f ? `<span class="flow-file">${esc(shortPath(f.file))}</span>` : ''}${reach}
-        ${riskHtml(g.risk)}${originChip(g)}${topicChip(g)}
-        <span class="spacer"></span>${statsHtml(st)}
-        <label class="viewed-toggle" title="Mark as viewed (v)"><input type="checkbox" data-group-reviewed="${gi}"${reviewed ? ' checked' : ''}><span>Viewed</span></label>
+        <span class="chev">▼</span><span class="num">${gi + 1}</span>${depth}<span class="title">${richText(g.label, false)}</span>
+        ${f ? `<span class="flow-file"${fileByPath.has(f.file) ? ` data-goto-file="${fileByPath.get(f.file)}"` : ''} title="${esc(f.file)}">${esc(shortPath(f.file))}</span>` : ''}${reach}
+        ${changedSince('g', gi) ? CHANGED_TAG : ''}${riskHtml(g.risk)}${originChip(g)}${topicChip(g)}
+        <span class="spacer"></span>${focusBtn('g' + gi)}${statsHtml(st)}
+        <label class="viewed-toggle" title="Mark as viewed (v)"><input type="checkbox" data-viewed="g${gi}"${reviewed ? ' checked' : ''}><span>Viewed</span></label>
     </div>`;
 }
 
@@ -1002,7 +1134,9 @@ function groupIntroHtml(g) {
         const bits = [];
         if (g.flow.called_by.length) bits.push(`Called by ${g.flow.called_by.map(link).join(', ')}`);
         if (g.flow.calls.length) bits.push(`Calls ${g.flow.calls.map(link).join(', ')}`);
-        if (g.reach?.via.length > 2) bits.push(`Tested via ${esc(g.reach.via.join(' → '))}`);
+        if (g.reach?.via.length > 2) bits.push(`Changed tests reach it via ${esc(g.reach.via.join(' → '))}`);
+        const seen = S.static || typeof previewSeen !== 'function' ? '' : previewSeen(namesIn(g));
+        if (seen) bits.push(seen);
         if (bits.length) parts.push(`<div class="flow-links">${bits.join(' · ')}</div>`);
     }
     if (g.requirement) parts.push(`<div class="asked">You asked: <q>${esc(g.requirement.quote)}</q> <button class="link-btn" data-req="${esc(g.requirement.id)}">${esc(g.requirement.id)}</button></div>`);
@@ -1087,7 +1221,8 @@ function renderFileBody(fi) {
 
 function isFolded(fi, hi) {
     const h = S.data.results[fi].hunks[hi];
-    return !!h.noise && S.hideNoise && !S.expandedNoise.has(fi + ':' + hi);
+    const k = fi + ':' + hi;
+    return ((!!h.noise && S.hideNoise) || (S.sinceOn && seenBefore(k))) && !S.expandedNoise.has(k);
 }
 
 /** Hunks in order, with runs of 2+ collapsed mechanical hunks folded into one row. */
@@ -1104,10 +1239,10 @@ function renderHunkList(list, withFile) {
 
 function noiseRunHtml(run, withFile) {
     const lines = run.reduce((n, { fi, hi }) => n + S.data.results[fi].hunks[hi].changes.filter(c => c.kind === 'added' || c.kind === 'removed').length, 0);
-    const kinds = [...new Set(run.map(({ fi, hi }) => NOISE_LABEL[S.data.results[fi].hunks[hi].noise] || 'mechanical'))];
+    const kinds = [...new Set(run.map(({ fi, hi }) => S.sinceOn && seenBefore(fi + ':' + hi) ? 'reviewed before' : NOISE_LABEL[S.data.results[fi].hunks[hi].noise] || 'mechanical'))];
     const keys = run.map(({ fi, hi }) => fi + ':' + hi).join(',');
     return `<div class="noise-run" data-run="${keys}" data-with-file="${withFile ? 1 : 0}">
-        <div class="noise-row">${run.length} mechanical changes · ${lines} line${pl(lines)} · ${esc(kinds.join(', '))} <button class="link-btn" data-open-run>show</button></div>
+        <div class="noise-row">${run.length} ${kinds.includes('reviewed before') ? '' : 'mechanical '}changes · ${lines} line${pl(lines)} · ${esc(kinds.join(', '))} <button class="link-btn" data-open-run>show</button></div>
         <div class="run-body">${run.map(({ fi, hi }) => renderHunk(fi, hi, withFile)).join('')}</div>
     </div>`;
 }
@@ -1125,8 +1260,9 @@ function expandRow(fi, from, to, delta) {
     </div>`;
 }
 
-function hunkChips(h, fi) {
-    const ids = h.manifest_refs || [];
+function hunkChips(h, fi, own) {
+    // The section is already named after this one.
+    const ids = (h.manifest_refs || []).filter(id => !own || E.get(id)?.kind !== 'logic' || E.get(id).short !== own);
     const chips = ids.slice(0, 4).map(id => {
         const e = E.get(id); if (!e) return '';
         return `<span class="hunk-chip k-${e.kind}" title="${esc(e.text)}">${KIND[e.kind].ic} ${esc(truncate(e.short || e.text, 40))}</span>`;
@@ -1142,50 +1278,155 @@ function renderHunk(fi, hi, withFile) {
     const oldCount = h.old_range.end ? h.old_range.end - h.old_range.start + 1 : 0;
     const newCount = h.new_range.end ? h.new_range.end - h.new_range.start + 1 : 0;
     const range = `@@ −${h.old_range.start},${oldCount} +${h.new_range.start},${newCount} @@`;
-    const fileLink = withFile ? `<span class="file-link" data-goto-file="${fi}" title="${esc(f.new_path)}">${esc(shortPath(f.new_path))}</span>` : '';
+    const flow = withFile ? groups[hunkGroup.get(key)]?.flow : null;
+    const sameFile = flow && flow.file === f.new_path;
+    const fileLink = withFile && !sameFile ? `<span class="file-link" data-goto-file="${fi}" title="${esc(f.new_path)}">${esc(shortPath(f.new_path))}</span>` : '';
     const testTag = h.test ? '<span class="tag test">test</span>' : '';
     // What the hunk touches leads; the raw @@ range is a quiet line reference.
     const onNew = newCount > 0;
     const [a, b] = onNew ? [h.new_range.start, h.new_range.end] : [h.old_range.start, h.old_range.end];
     const lines = `${onNew ? '' : 'old '}L${a}${b > a ? '–' + b : ''}`;
-    const head = `<div class="hunk-head">${fileLink}<span class="hunk-chips">${hunkChips(h, fi)}</span>${testTag}<span class="range" title="${range}">${lines}</span></div>`;
-    const collapsed = h.noise && S.hideNoise && !S.expandedNoise.has(key);
+    const chips = hunkChips(h, fi, sameFile ? flow.name || groups[hunkGroup.get(key)].label : '');
+    const head = `<div class="hunk-head${fileLink || chips || testTag ? '' : ' bare'}">${fileLink}<span class="hunk-chips">${chips}</span>${testTag}<span class="range" title="${range}">${lines}</span></div>`;
+    const collapsed = isFolded(fi, hi);
     const body = collapsed
-        ? `<div class="noise-row">${n} line${pl(n)} · ${NOISE_LABEL[h.noise] || h.noise} <button class="link-btn" data-show-noise="${key}">show</button></div>`
+        ? `<div class="noise-row">${n} line${pl(n)} · ${S.sinceOn && seenBefore(key) ? 'reviewed before' : NOISE_LABEL[h.noise] || h.noise} <button class="link-btn" data-show-noise="${key}">show</button></div>`
         : (viewMode() === 'split' ? renderSplitRows(fi, h) : renderUnifiedRows(fi, h));
     return `<div class="hunk${h.noise ? ' is-noise' : ''}" id="h-${fi}-${hi}" data-hunk="${key}">${head}${body}</div>`;
 }
 
-function rowNoise(c) {
-    if (!c.noise || !S.hideNoise) return ['', ''];
-    const blank = !(c.content_new ?? c.content_old ?? '').trim();
-    return [' noise', blank ? '' : `<span class="ntag">${NOISE_LABEL[c.noise] || ''}</span>`];
+// --- Moved code ---
+function indexMoves() {
+    const d = S.data;
+    const all = [
+        ...(d.cross_file?.moves || []).map(m => ({ name: m.renamed_to || m.name, was: m.renamed_to ? m.name : '', from: fileByPath.get(m.from_file), to: fileByPath.get(m.to_file), a: m.from_location, b: m.to_location })),
+        ...d.results.flatMap((r, fi) => r.manifest.moved_code.map(m => ({ name: m.name, was: '', from: fi, to: fi, a: m.from_location, b: m.to_location }))),
+    ].filter(m => m.from !== undefined && m.to !== undefined && m.a.line_start && m.b.line_start);
+    // When a whole class moved, its methods don't need their own note.
+    const inside = (x, y) => x !== y && x.from === y.from && x.to === y.to && x.a.line_start >= y.a.line_start && x.a.line_end <= y.a.line_end
+        && x.b.line_start >= y.b.line_start && x.b.line_end <= y.b.line_end && (x.b.line_end - x.b.line_start < y.b.line_end - y.b.line_start);
+    moves = all.filter(m => !all.some(o => inside(m, o)));
+    for (const m of moves) {
+        const was = splitLines(d.files[m.from].old_source).slice(m.a.line_start - 1, m.a.line_end), now = splitLines(d.files[m.to].new_source).slice(m.b.line_start - 1, m.b.line_end);
+        m.rows = compareLines(was, now);
+        // A blank line more or less isn't an edit.
+        m.edits = m.rows ? m.rows.filter(r => r.kind !== 'context' && (r.kind === 'added' ? now[r.j] : was[r.i]).trim()).length : 0;
+        // Its first added line in the diff, where the note about it goes.
+        m.at = d.results[m.to].hunks.flatMap(h => h.changes).find(c => c.kind === 'added' && c.new_span?.start_line >= m.b.line_start && c.new_span.start_line <= m.b.line_end)?.new_span.start_line;
+    }
 }
 
-function renderUnifiedRows(fi, h) {
+/** What changed between two pieces of code, indentation aside. Null when they're too long to compare. */
+function compareLines(a, b) {
+    const n = a.length, m = b.length;
+    if (n * m > 4e6) return null;
+    const A = a.map(l => l.trim()), B = b.map(l => l.trim());
+    const w = m + 1, len = new Uint16Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
+        len[i * w + j] = A[i] === B[j] ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
+    const out = [];
+    let i = 0, j = 0;
+    while (i < n || j < m) {
+        if (i < n && j < m && A[i] === B[j]) { out.push({ kind: 'context', i, j }); i++; j++; }
+        else if (i < n && (j >= m || len[(i + 1) * w + j] >= len[i * w + j + 1])) out.push({ kind: 'removed', i: i++ });
+        else out.push({ kind: 'added', j: j++ });
+    }
+    return out;
+}
+
+/** The note above code that moved here with edits. */
+function movedNote(fi, line) {
+    return moves.map((m, i) => {
+        if (m.to !== fi || m.at !== line || !(m.edits || m.was || !m.rows)) return '';
+        const from = `${m.from === m.to ? 'line ' : esc(shortPath(S.data.files[m.from].old_path)) + ':'}${m.a.line_start}`;
+        return `<div class="moved-note"><span class="k-moved">⇄</span><span class="txt"><b>${esc(m.name)}</b> moved from ${from}${m.was ? `, was <b>${esc(m.was)}</b>` : ''}${m.rows ? `, ${m.edits ? `${m.edits} line${pl(m.edits)} edited` : 'otherwise unchanged'}` : ''}</span>
+            ${m.rows && m.edits ? `<button class="link-btn" data-compare="${i}" aria-expanded="false">Compare</button>` : ''}</div>`;
+    }).join('');
+}
+
+/** Open the comparison under its note. In unified view it replaces the rows it covers. */
+function toggleCompare(btn) {
+    const m = moves[+btn.dataset.compare], note = btn.closest('.moved-note'), open = btn.getAttribute('aria-expanded') !== 'true';
+    btn.setAttribute('aria-expanded', String(open));
+    btn.textContent = open ? 'Show as added' : 'Compare';
+    if (open) note.insertAdjacentHTML('afterend', `<div class="moved-compare">${compareRows(m)}</div>`);
+    else note.nextElementSibling.remove();
+    if (viewMode() === 'split') { if (!open) return; btn.textContent = 'Close'; return; }
+    note.closest('.hunk').querySelectorAll(':scope > .row.add, :scope > .moved-note').forEach(r => {
+        const line = +(r.dataset.a || '').slice(1);
+        if (line >= m.b.line_start && line <= m.b.line_end) r.classList.toggle('hidden', open);
+    });
+}
+
+function compareRows(m) {
+    const lang = fileLang(m.to);
+    const changes = m.rows.map(r => ({
+        kind: r.kind,
+        content_old: r.i === undefined ? undefined : splitLines(S.data.files[m.from].old_source)[m.a.line_start - 1 + r.i],
+        content_new: r.j === undefined ? undefined : splitLines(S.data.files[m.to].new_source)[m.b.line_start - 1 + r.j],
+        old_span: r.i === undefined ? null : { start_line: m.a.line_start + r.i }, new_span: r.j === undefined ? null : { start_line: m.b.line_start + r.j },
+    }));
+    return renderUnifiedRows(m.to, { changes, compare: true }, m.from);
+}
+
+/** "moved, unchanged", with where to or from. */
+function movedTag(c, fi) {
+    const old = c.kind === 'removed', line = (old ? c.old_span : c.new_span)?.start_line;
+    const m = moves.find(m => (old ? m.from : m.to) === fi && line >= (old ? m.a : m.b).line_start && line <= (old ? m.a : m.b).line_end);
+    if (!m) return null;
+    const other = old ? m.to : m.from, at = (old ? m.b : m.a).line_start;
+    const path = old ? S.data.files[other].new_path : S.data.files[other].old_path;
+    return { m, html: `moved ${old ? 'to' : 'from'} ${other === fi ? `line ${at}` : `${esc(baseName(path))}:${at}`}, unchanged`, title: `${path}:${at}` };
+}
+
+/** The class and label for a quiet line. `run` carries the last label, so a run of lines is labeled once. */
+function rowNoise(c, run, fi) {
+    if (S.sinceOn && !run.compare && S.last.lines.has(c)) {
+        const at = 'seen' + c.kind;
+        if (run.at === at || !(c.content_new ?? c.content_old ?? '').trim()) return [' noise', ''];
+        run.at = at;
+        return [' noise', '<span class="ntag">reviewed before</span>'];
+    }
+    if (!c.noise || !S.hideNoise) { run.at = ''; return ['', '']; }
+    const blank = !(c.content_new ?? c.content_old ?? '').trim();
+    const moved = c.noise === 'moved' ? movedTag(c, fi) : null;
+    const at = c.kind + c.noise + (moved ? moves.indexOf(moved.m) : '');
+    if (blank || run.at === at) return [' noise', ''];
+    run.at = at;
+    if (moved) return [' noise', `<span class="ntag" title="${esc(moved.title)}">${moved.html}</span>`];
+    return [' noise', `<span class="ntag">${NOISE_LABEL[c.noise] || ''}</span>`];
+}
+
+function renderUnifiedRows(fi, h, oldFi = fi) {
     const lang = fileLang(fi);
-    const items = collapseContext(h.changes);
+    const seen = c => S.sinceOn && !h.compare && c.kind !== 'context' && S.last.lines.has(c);
+    const items = collapseContext(h.changes, seen);
+    const run = { at: '', compare: h.compare };
     let html = '';
     for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        if (it.type === 'gap') { html += `<div class="expand" data-inline-expand>↕ ${it.count} unchanged line${pl(it.count)}</div>`; html += `<div class="hidden" data-inline-lines>${it.changes.map(c => ctxRow(fi, c, lang)).join('')}</div>`; continue; }
+        if (it.type === 'gap') { run.at = ''; html += `<div class="expand" data-inline-expand>↕ ${it.count} ${it.changes.some(seen) ? 'reviewed or unchanged' : 'unchanged'} line${pl(it.count)}</div>`; html += `<div class="hidden" data-inline-lines>${it.changes.map(c => seen(c) ? seenRow(fi, c, lang, oldFi) : ctxRow(fi, c, lang)).join('')}</div>`; continue; }
         const c = it.change;
-        if (c.kind === 'context') { html += ctxRow(fi, c, lang); continue; }
+        if (c.kind === 'context') { run.at = ''; html += ctxRow(fi, c, lang); continue; }
         if (c.kind === 'removed') {
             const next = items[i + 1]?.change;
             const pairable = next && next.kind === 'added' && isSinglePair(items, i);
-            const [ncls, ntag] = rowNoise(c);
+            const [ncls, ntag] = rowNoise(c, run, fi);
+            // Inside a comparison there's nothing more to say about the move.
+            const note = !h.compare && pairable ? movedNote(fi, next.new_span?.start_line) : '';
             if (pairable) {
+                html += note;
                 const wd = wordDiff(c.content_old || '', next.content_new || '');
-                const [ncls2, ntag2] = rowNoise(next);
-                html += row('del' + ncls, c.old_span?.start_line, '', '−', wordHtml(fi, 'old', c.old_span?.start_line, c.content_old, wd, 'del', lang), ntag, 'o' + c.old_span?.start_line);
+                const [ncls2, ntag2] = rowNoise(next, run, fi);
+                html += row('del' + ncls, c.old_span?.start_line, '', '−', wordHtml(oldFi, 'old', c.old_span?.start_line, c.content_old, wd, 'del', lang), ntag, 'o' + c.old_span?.start_line);
                 html += row('add' + ncls2, '', next.new_span?.start_line, '+', wordHtml(fi, 'new', next.new_span?.start_line, next.content_new, wd, 'add', lang), ntag2, 'n' + next.new_span?.start_line);
                 i++;
             } else {
-                html += row('del' + ncls, c.old_span?.start_line, '', '−', hl(fi, 'old', c.old_span?.start_line, c.content_old, lang), ntag, 'o' + c.old_span?.start_line);
+                html += row('del' + ncls, c.old_span?.start_line, '', '−', hl(oldFi, 'old', c.old_span?.start_line, c.content_old, lang), ntag, 'o' + c.old_span?.start_line);
             }
         } else if (c.kind === 'added') {
-            const [ncls, ntag] = rowNoise(c);
+            const [ncls, ntag] = rowNoise(c, run, fi);
+            if (!h.compare) html += movedNote(fi, c.new_span?.start_line);
             html += row('add' + ncls, '', c.new_span?.start_line, '+', hl(fi, 'new', c.new_span?.start_line, c.content_new, lang), ntag, 'n' + c.new_span?.start_line);
         }
     }
@@ -1198,6 +1439,10 @@ function isSinglePair(items, i) {
     return (!prev || prev.kind !== 'removed') && (!after || after.kind !== 'added');
 }
 
+function seenRow(fi, c, lang, oldFi) {
+    const old = c.kind === 'removed', line = (old ? c.old_span : c.new_span)?.start_line;
+    return row(`${old ? 'del' : 'add'} noise`, old ? line : '', old ? '' : line, old ? '−' : '+', hl(old ? oldFi : fi, old ? 'old' : 'new', line, old ? c.content_old : c.content_new, lang), '', (old ? 'o' : 'n') + line);
+}
 function ctxRow(fi, c, lang) {
     return row('ctx', c.old_span?.start_line, c.new_span?.start_line, ' ', hl(fi, 'new', c.new_span?.start_line, c.content_new ?? c.content_old, lang), '', 'n' + c.new_span?.start_line);
 }
@@ -1225,7 +1470,9 @@ function renderSplitRows(fi, h) {
         i++;
     }
     // Collapse long context runs.
-    const keep = rows.map(r => r.t !== 'ctx');
+    const seen = c => !c || S.last.lines.has(c);
+    const quiet = r => S.sinceOn && r.t !== 'ctx' && seen(r.l) && seen(r.r);
+    const keep = rows.map(r => r.t !== 'ctx' && !quiet(r));
     const out = [];
     for (let k = 0; k < rows.length; k++) {
         const near = keep.slice(Math.max(0, k - 3), k + 4).some(Boolean);
@@ -1234,10 +1481,10 @@ function renderSplitRows(fi, h) {
     let html = '', hidden = [];
     const flush = () => {
         if (!hidden.length) return;
-        html += `<div class="expand" data-inline-expand>↕ ${hidden.length} unchanged line${pl(hidden.length)}</div><div class="hidden" data-inline-lines>${hidden.map(r => splitRow(fi, r, lang)).join('')}</div>`;
+        html += `<div class="expand" data-inline-expand>↕ ${hidden.length} ${hidden.some(quiet) ? 'reviewed or unchanged' : 'unchanged'} line${pl(hidden.length)}</div><div class="hidden" data-inline-lines>${hidden.map(r => splitRow(fi, r, lang)).join('')}</div>`;
         hidden = [];
     };
-    out.forEach((r, k) => { if (r) { flush(); html += splitRow(fi, r, lang); } else hidden.push(rows[k]); });
+    out.forEach((r, k) => { if (r) { flush(); if (r.r?.kind === 'added') html += movedNote(fi, r.r.new_span?.start_line); html += splitRow(fi, r, lang); } else hidden.push(rows[k]); });
     flush();
     return html;
 }
@@ -1257,11 +1504,11 @@ function splitRow(fi, r, lang) {
     return `<div class="row${noisy ? ' noise' : ''}" data-a="${anchor}"><span class="gl ${lc}">${L?.old_span?.start_line || ''}</span><span class="pf ${lc}">${L ? '−' : ''}</span><span class="cd ${lc}">${left}</span><span class="gl mid ${rc}">${R?.new_span?.start_line || ''}</span><span class="pf ${rc}">${R ? '+' : ''}</span><span class="cd ${rc}">${right}</span></div>`;
 }
 
-// Keep 3 lines of context around changes; longer runs become an inline expander.
-function collapseContext(changes) {
+/** Keep 3 lines around each change. Longer runs become an expander, and so do lines `quiet` says were reviewed before. */
+function collapseContext(changes, quiet = () => false) {
     const keep = new Uint8Array(changes.length);
     changes.forEach((c, i) => {
-        if (c.kind !== 'context') for (let j = Math.max(0, i - 3); j <= Math.min(changes.length - 1, i + 3); j++) keep[j] = 1;
+        if (c.kind !== 'context' && !quiet(c)) for (let j = Math.max(0, i - 3); j <= Math.min(changes.length - 1, i + 3); j++) keep[j] = 1;
     });
     const out = [];
     for (let i = 0; i < changes.length;) {
@@ -1312,7 +1559,7 @@ function navigable() {
     return order.filter(k => {
         const [fi, hi] = k.split(':').map(Number);
         const h = S.data.results[fi].hunks[hi];
-        return !(S.hideNoise && h.noise);
+        return !(S.hideNoise && h.noise) && !(S.sinceOn && seenBefore(k)) && (!S.focus || S.focus.keys.has(sectionOf(k)));
     });
 }
 
@@ -1321,7 +1568,11 @@ function navigateChange(dir) {
     if (!list.length) { toast('No changes to navigate' + (S.hideNoise ? ' (mechanical changes are hidden, press m)' : '')); return; }
     // Continue from the hunk nearest the top of the viewport.
     let idx = list.indexOf(order[S.currentHunk]);
-    if (idx < 0) idx = dir > 0 ? -1 : list.length;
+    if (idx < 0 && S.currentHunk >= 0) {
+        // The current change is folded, so continue from its place in the list.
+        const after = list.findIndex(k => order.indexOf(k) > S.currentHunk);
+        idx = after < 0 ? list.length - (dir > 0 ? 1 : 0) : dir > 0 ? after - 1 : after;
+    } else if (idx < 0) idx = dir > 0 ? -1 : list.length;
     const next = Math.max(0, Math.min(list.length - 1, idx + dir));
     const [fi, hi] = list[next].split(':').map(Number);
     revealHunk(fi, hi, null, false);
@@ -1329,20 +1580,31 @@ function navigateChange(dir) {
     updateNavCounter();
 }
 
+/** Make a change the current one. The scroll observer waits, since it can't see folded changes and would pick another. */
+let holdUntil = 0;
+function setCurrent(idx) {
+    S.currentHunk = idx;
+    holdUntil = performance.now() + (instantScroll ? 150 : 700);
+    updateNavCounter();
+}
+
 function onHunkVisible(entries) {
-    for (const en of entries) {
-        if (!en.isIntersecting) continue;
-        const idx = order.indexOf(en.target.dataset.hunk);
-        if (idx >= 0) { S.currentHunk = idx; updateNavCounter(); }
-    }
+    if (performance.now() < holdUntil) return;
+    // After a jump several come into view at once. The one being read is the topmost.
+    const top = entries.filter(en => en.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+    const idx = top ? order.indexOf(top.target.dataset.hunk) : -1;
+    if (idx >= 0) { S.currentHunk = idx; updateNavCounter(); }
 }
 
 function updateNavCounter() {
     const list = navigable();
+    const hidden = (S.focus ? order.filter(k => S.focus.keys.has(sectionOf(k))).length : order.length) - list.length;
     const cur = list.indexOf(order[S.currentHunk]);
+    const folded = S.sinceOn ? 'earlier or mechanical' : 'mechanical';
     document.getElementById('nav-counter').textContent = list.length
-        ? `${cur >= 0 ? `Change ${cur + 1} of ${list.length}` : `${list.length} change${pl(list.length)}`}${S.hideNoise && list.length < order.length ? ` · ${order.length - list.length} mechanical hidden` : ''}`
-        : (order.length ? `${order.length} mechanical change${pl(order.length)} hidden` : 'No changes');
+        ? `${cur >= 0 ? `Change ${cur + 1} of ${list.length}` : `${list.length} change${pl(list.length)}`}`
+        : (hidden ? `${hidden} ${folded} change${pl(hidden)} hidden` : 'No changes');
+    document.getElementById('nav-counter').title = hidden && list.length ? `${hidden} ${folded} change${hidden === 1 ? ' is' : 's are'} folded (${S.sinceOn ? 'Esc' : 'm'} shows them)` : '';
     const k = order[S.currentHunk];
     document.getElementById('nav-location').textContent = k ? S.data.files[+k.split(':')[0]].new_path : '';
     markCurrent();
@@ -1373,11 +1635,131 @@ function markCurrent() {
     else if (r.bottom > b.bottom - 8) box.scrollTop += r.bottom - (b.bottom - 8);
 }
 
+// --- Focus ---
+/** Show only these sections. Keys look like 'g3' or 'f2'. */
+function setFocus(keys, label) {
+    S.focus = { keys: new Set(keys), label };
+    applyFocus();
+    const first = document.getElementById('s-' + keys[0]);
+    if (first?.classList.contains('collapsed')) { first.classList.remove('collapsed'); S.collapsedSections.delete(keys[0]); }
+    if (first) renderSectionBody(first);
+    window.scrollTo({ top: 0 });
+    setCurrent(order.findIndex(k => S.focus.keys.has(sectionOf(k))));
+}
+function clearFocus() {
+    if (!S.focus) return;
+    if (S.focus.since) { showSince(false); return; }
+    const k = order[S.currentHunk], key = k ? sectionOf(k) : [...S.focus.keys][0];
+    S.focus = sinceFocus();
+    applyFocus();
+    const section = document.getElementById('s-' + key);
+    if (section) { renderAbove(section); section.scrollIntoView({ block: 'start' }); }
+    setCurrent(S.currentHunk);
+}
+function applyFocus() {
+    document.body.classList.toggle('focused', !!S.focus);
+    document.body.classList.toggle('since', !!S.focus?.since);
+    document.querySelectorAll('#diff-scroll > .section').forEach(s => s.classList.toggle('in-focus', !!S.focus?.keys.has(s.dataset.key)));
+    document.getElementById('focus-bar').innerHTML = S.focus
+        ? `<span>Showing only ${S.focus.since ? esc(S.focus.label) : `<b>${esc(S.focus.label)}</b>`}</span><button class="plain-btn" data-action="clear-focus" title="Show everything (Esc)">Show everything</button>`
+        : S.last ? `<span>${S.last.fresh} change${pl(S.last.fresh)} new since your last review, ${ago(S.last.at)}</span><button class="plain-btn" data-action="since">Show only what's new</button>` : '';
+}
+/** The section a change is shown in. */
+function sectionOf(k) { return grouped() ? 'g' + hunkGroup.get(k) : 'f' + k.split(':')[0]; }
+function sectionLabel(key) { return key[0] === 'g' ? groups[+key.slice(1)].label.replace(/`/g, '') : S.data.files[+key.slice(1)].new_path; }
+function focusOne(key) { setFocus([key], sectionLabel(key)); }
+/** Going to a section outside the focus moves the focus there. */
+function bringIntoFocus(section) {
+    if (!S.focus || S.focus.keys.has(section.dataset.key)) return;
+    if (!S.focus.since) { focusOne(section.dataset.key); return; }
+    S.sinceOn = false; S.focus = null;
+    applyFocus();
+}
+
+// --- Since your last review ---
+/** What's in front of the reviewer now, to tell later what's new. */
+function checkpoint() {
+    const lines = [...lineSigs().values()];
+    return { at: Math.floor(Date.now() / 1000), hunks: [...new Set(sigs.values())], lines: lines.length > 40000 ? [] : lines };
+}
+const lineText = c => c.content_new ?? c.content_old ?? '';
+/** Each changed line, by its text and the lines around it, so the same text somewhere else is another line. */
+function lineSigs() {
+    const out = new Map();
+    S.data.results.forEach((r, fi) => r.hunks.forEach(h => {
+        const full = h.changes.filter(c => lineText(c).trim());
+        const at = new Map(full.map((c, i) => [c, i]));
+        for (const c of h.changes) {
+            if (c.kind === 'context') continue;
+            const i = at.get(c), near = i === undefined ? [] : [full[i - 1], full[i + 1]].map(x => x ? x.kind[0] + lineText(x) : '');
+            out.set(c, hashText([S.data.files[fi].new_path, c.kind[0] + lineText(c), ...near].join('\n')));
+        }
+    }));
+    return out;
+}
+/** The changed lines that were there at the last review. When it isn't clear which ones were, they count as new. */
+function seenLines(saved, hunks) {
+    const count = list => list.reduce((m, x) => m.set(x, (m.get(x) || 0) + 1), new Map());
+    const now = lineSigs(), before = count(saved), after = count([...now.values()]), out = new Set();
+    S.data.results.forEach((r, fi) => r.hunks.forEach((h, hi) => {
+        const changed = h.changes.filter(c => now.has(c)), same = new Set(changed.filter(c => after.get(now.get(c)) <= (before.get(now.get(c)) || 0)));
+        // Something is different here, a deleted line for example. Show all of it when no line says what.
+        const clear = changed.some(c => lineText(c).trim() && !same.has(c));
+        if (clear || hunks.has(sigs.get(fi + ':' + hi))) same.forEach(c => out.add(c));
+    }));
+    return out;
+}
+
+/** Take up the last finished review, if this one has something it didn't. */
+function loadLast() {
+    const seen = S.progress.seen;
+    S.last = null;
+    if (!seen) return;
+    const hunks = new Set(seen.hunks), all = [...sigs.values()], fresh = all.filter(x => !hunks.has(x)).length;
+    // Nothing in common (a rewrite, say) is a new review.
+    if (fresh && fresh < all.length) S.last = { at: seen.at, hunks, lines: seenLines(seen.lines, hunks), fresh };
+}
+function seenBefore(k) { return !!S.last && S.last.hunks.has(sigs.get(k)); }
+
+function sinceFocus() {
+    if (!S.sinceOn) return null;
+    const keys = new Set([...sigs.keys()].filter(k => !seenBefore(k)).map(sectionOf));
+    return keys.size ? { keys, since: true, label: `what's new since your last review, ${ago(S.last.at)}` } : null;
+}
+function showSince(on) {
+    S.sinceOn = on;
+    S.focus = sinceFocus();
+    S.expandedNoise.clear();
+    S.currentHunk = -1;
+    renderOverview(); renderMain();
+    window.scrollTo({ top: 0 });
+}
+
+function finishReview() {
+    const { total, done } = progress(), left = total - done, what = progress().bySection ? 'section' : 'file';
+    const finish = () => {
+        for (const x of sigs.values()) S.progress.v[x] = 1;
+        S.data.files.forEach((_, i) => unitSigs('f', i).forEach(x => { S.progress.v[x] = 1; }));
+        groups.forEach((_, i) => unitSigs('g', i).forEach(x => { S.progress.v[x] = 1; }));
+        saveProgress();
+        foldSections();
+        renderHeader(); renderOverview(); renderSidebar(); renderMain();
+        window.scrollTo({ top: 0 });
+        toast('Review finished. Next time, only what\'s new is shown.', 'ok');
+    };
+    if (!left) { finish(); return; }
+    showDialog({
+        title: 'Finish this review?',
+        body: `<p>${left} ${what}${pl(left)} ${left === 1 ? 'isn\'t' : 'aren\'t'} marked as viewed. Finishing marks ${left === 1 ? 'it' : 'them'} too. When the change is updated, you'll see only what's new.</p>`,
+        actions: [{ label: 'Keep reviewing' }, { label: 'Finish review', primary: true, onClick: finish }],
+    });
+}
+
 /** Render the lazily rendered sections above `section`, so a scroll to it lands where it stays. */
 function renderAbove(section) {
     for (const b of document.querySelectorAll('.section-body[data-pending]')) {
         const s = b.closest('.section');
-        if (s !== section && !s.classList.contains('collapsed') && (s.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING)) renderSectionBody(s);
+        if (s !== section && !s.classList.contains('collapsed') && (!S.focus || s.classList.contains('in-focus')) && (s.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING)) renderSectionBody(s);
     }
 }
 
@@ -1387,6 +1769,7 @@ function revealHunk(fi, hi, line, flash = true, side = 'new') {
     const section = document.getElementById('s-' + secKey);
     if (!section) return;
     if (section.classList.contains('collapsed')) { section.classList.remove('collapsed'); S.collapsedSections.delete(secKey); }
+    bringIntoFocus(section);
     renderAbove(section);
     renderSectionBody(section);
     let el = document.getElementById(`h-${fi}-${hi}`);
@@ -1415,7 +1798,7 @@ function revealHunk(fi, hi, line, flash = true, side = 'new') {
     target.scrollIntoView({ block: target === el || target === intro ? 'start' : 'center', behavior: scrollBehavior() });
     if (flash) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); }
     const idx = order.indexOf(key);
-    if (idx >= 0) { S.currentHunk = idx; updateNavCounter(); }
+    if (idx >= 0) setCurrent(idx);
 }
 
 function jumpToEntry(id) {
@@ -1423,6 +1806,7 @@ function jumpToEntry(id) {
     const hs = entryHunks.get(id);
     if (hs && hs.length) { revealHunk(hs[0].fi, hs[0].hi, e?.line, true, e?.side); closeMobileSidebar(); return; }
     if (e && e.fi >= 0) { jumpToFile(e.fi, e.line); return; }
+    if (e?.path && checkItems().facts.some(x => x.id === id)) { showFinding(id); return; }
     toast(e?.path ? `${e.path}${e.line ? ':' + e.line : ''} is not part of this diff.` : 'This change has no location in the diff.');
 }
 
@@ -1436,9 +1820,11 @@ function jumpToFile(fi, line) {
     const section = document.getElementById('s-f' + fi);
     if (!section) return;
     section.classList.remove('collapsed'); S.collapsedSections.delete('f' + fi);
+    bringIntoFocus(section);
     renderAbove(section);
     renderSectionBody(section);
     section.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
+    setCurrent(order.findIndex(k => k.startsWith(fi + ':')));
     if (line) toast(`Line ${line} is unchanged. Use “Show unchanged lines” in the file to see it.`);
 }
 
@@ -1454,7 +1840,13 @@ function currentFileIdx() {
 }
 
 function jumpSection(dir) {
-    const sections = [...document.querySelectorAll('.section')];
+    if (S.focus?.keys.size === 1) {
+        const all = [...document.querySelectorAll('#diff-scroll > .section')].map(s => s.dataset.key);
+        const next = all[all.indexOf([...S.focus.keys][0]) + dir];
+        if (next) focusOne(next);
+        return;
+    }
+    const sections = [...document.querySelectorAll('.section')].filter(s => s.offsetParent);
     const top = 100;
     let idx = sections.findIndex(s => s.getBoundingClientRect().top > top + 2);
     if (idx < 0) idx = sections.length;
@@ -1462,7 +1854,108 @@ function jumpSection(dir) {
     target?.scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
 
-// --- Reviewed state ---
+// --- Progress ---
+// Kept per change, by what the change says. A file or a section is viewed when all its changes are. So every
+// view agrees, a change that's edited needs another look by itself, and one that only moved down doesn't.
+let sigs = new Map(); // "fi:hi" → the change's signature
+
+function hashText(str) {
+    let a = 0xdeadbeef, b = 0x41c6ce57;
+    for (let i = 0; i < str.length; i++) {
+        const c = str.charCodeAt(i);
+        a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677);
+    }
+    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+    return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
+function signChanges() {
+    sigs = new Map();
+    const same = new Map();
+    S.data.results.forEach((r, fi) => r.hunks.forEach((h, hi) => {
+        // With two lines on each side, so the same edit somewhere else is another change.
+        const lines = h.changes.filter(c => c.kind !== 'context' || (c.content_new ?? c.content_old ?? '').trim());
+        const at = lines.flatMap((c, i) => c.kind === 'context' ? [] : [i]);
+        const near = lines.slice(Math.max(0, at[0] - 2), at[at.length - 1] + 3);
+        const sig = hashText(S.data.files[fi].new_path + '\n' + near.map(c => c.kind[0] + (c.content_new ?? c.content_old ?? '')).join('\n'));
+        same.set(sig, [...(same.get(sig) || []), fi + ':' + hi]);
+    }));
+    // When some look just alike, another one makes them all new, since there's no telling which it is.
+    for (const [sig, keys] of same) keys.forEach((k, n) => sigs.set(k, keys.length > 1 ? `${sig}.${n + 1}of${keys.length}` : sig));
+}
+
+/** The signatures a file ('f') or section ('g') stands for. One without changes to show gets its own. */
+function unitSigs(kind, i) {
+    if (kind === 'f') {
+        const f = S.data.files[i], n = S.data.results[i].hunks.length;
+        return n ? Array.from({ length: n }, (_, hi) => sigs.get(i + ':' + hi)) : [hashText(['file', f.old_path, f.new_path, f.status, f.old_source, f.new_source].join('\n'))];
+    }
+    let hs = groupHunks(i);
+    // Its lines are shown in another section, so viewing them there counts here.
+    if (!hs.length) hs = [...new Map(groups[i].ids.flatMap(id => entryHunks.get(id) || []).map(h => [h.fi + ':' + h.hi, h])).values()];
+    return hs.length ? hs.map(({ fi, hi }) => sigs.get(fi + ':' + hi)) : [hashText(['section', groups[i].key, ...groups[i].ids.map(id => E.get(id)?.text)].join('\n'))];
+}
+const unitKey = (kind, i) => kind === 'f' ? 'f:' + S.data.files[i].new_path : 'g:' + groups[i].key;
+
+/** 'on' (all viewed), 'part' or ''. */
+function viewState(kind, i) {
+    const all = unitSigs(kind, i), n = all.filter(x => S.progress.v[x]).length;
+    return n === all.length ? 'on' : n ? 'part' : '';
+}
+function isViewed(kind, i) { return viewState(kind, i) === 'on'; }
+
+const CHANGED_TAG = '<span class="tag changed" title="You had viewed all of this. Some of it is new or changed since">changed since viewed</span>';
+/** It was fully viewed before and has changed since. */
+function changedSince(kind, i) { return !!S.progress.done[unitKey(kind, i)] && !isViewed(kind, i); }
+
+/** The repository and what's being compared, so the key stays the same when the code changes. */
+function reviewKey() {
+    const src = S.data.source || {};
+    return [src.repo || '', (src.label || '').replace(/ \(with uncommitted\)$/, '') || S.data.files.map(f => f.new_path).join(',').slice(0, 400)].join('|');
+}
+
+function loadProgress() {
+    signChanges();
+    const saved = S.data.progress || store.get('progress:' + reviewKey(), null);
+    S.progress = { v: {}, done: {}, checked: {}, ...saved };
+    loadLast();
+    if (saved) return;
+    // Marks from before 0.7, kept per file with the file list as the key.
+    const old = sourceKey(), viewed = store.get('viewed:' + old, {}), checked = store.get('checked:' + old, {});
+    S.data.files.forEach((f, fi) => { if (viewed[f.new_path] && viewed[f.new_path] === fileSignature(fi)) unitSigs('f', fi).forEach(x => { S.progress.v[x] = 1; }); });
+    const { facts, notes } = checkItems();
+    for (const x of [...facts, ...notes]) if (checked[x.oldKey || x.key]) S.progress.checked[x.key] = true;
+}
+
+let progressTimer = 0;
+function saveProgress() {
+    // Remember what's complete, to say when it has changed later.
+    S.data.files.forEach((_, i) => { if (isViewed('f', i)) S.progress.done[unitKey('f', i)] = 1; });
+    if (grouped()) groups.forEach((_, i) => { if (isViewed('g', i)) S.progress.done[unitKey('g', i)] = 1; });
+    // When everything is viewed the review is finished, and the next one starts from here.
+    if (sigs.size && [...sigs.values()].every(x => S.progress.v[x])) S.progress.seen = checkpoint();
+    store.set('progress:' + reviewKey(), S.progress);
+    if (S.static) return;
+    // The server keeps it too, since browser storage is separate for each port.
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(sendProgress, 300);
+}
+function sendProgress() {
+    clearTimeout(progressTimer);
+    progressTimer = 0;
+    return postJson('/api/progress', { progress: S.progress, review: S.data.review }, { keepalive: true }).catch(() => {});
+}
+window.addEventListener('pagehide', () => { if (progressTimer) sendProgress(); });
+
+/** Fold what's viewed, and generated or binary files. */
+function foldSections() {
+    S.collapsedSections = new Set();
+    S.data.files.forEach((f, fi) => { if (f.binary || S.data.results[fi].review.generated || isViewed('f', fi)) S.collapsedSections.add('f' + fi); });
+    groups.forEach((_, gi) => { if (isViewed('g', gi)) S.collapsedSections.add('g' + gi); });
+}
+
+/** How marks were checked before 0.7. */
 function fileSignature(fi) {
     let h = 0;
     for (const hunk of S.data.results[fi].hunks) for (const c of hunk.changes) {
@@ -1472,39 +1965,47 @@ function fileSignature(fi) {
     return String(h);
 }
 
-function setViewed(fi, on) {
-    const f = S.data.files[fi];
-    if (on) S.viewed[f.new_path] = fileSignature(fi); else delete S.viewed[f.new_path];
-    store.set('viewed:' + sourceKey(), S.viewed);
-    if (on && S.changedSinceViewed[f.new_path]) {
-        delete S.changedSinceViewed[f.new_path];
-        store.set('changed:' + sourceKey(), S.changedSinceViewed);
-        const head = document.querySelector(`#s-f${fi} .tag.changed`);
-        head?.remove();
+/** Mark a file ('f') or a section ('g') as viewed, or not. */
+function setViewed(kind, i, on) {
+    for (const x of unitSigs(kind, i)) { if (on) S.progress.v[x] = 1; else delete S.progress.v[x]; }
+    if (!on) {
+        // Taking a mark back isn't the code changing.
+        delete S.progress.done[unitKey(kind, i)];
+        if (kind === 'g') for (const { fi } of groupHunks(i)) delete S.progress.done[unitKey('f', fi)];
+        else for (const k of Object.keys(S.progress.done)) if (k[0] === 'g') delete S.progress.done[k];
     }
-    const section = document.getElementById('s-f' + fi);
+    saveProgress();
+    const key = kind + i, section = document.getElementById('s-' + key);
+    on ? S.collapsedSections.add(key) : S.collapsedSections.delete(key);
     if (section) {
         section.classList.toggle('viewed', on);
         section.classList.toggle('collapsed', on);
-        on ? S.collapsedSections.add('f' + fi) : S.collapsedSections.delete('f' + fi);
-        const cb = section.querySelector('[data-viewed]'); if (cb) cb.checked = on;
+        if (on) section.querySelector('.section-head .tag.changed')?.remove();
+        else renderSectionBody(section);
+        const cb = section.querySelector('[data-viewed]');
+        if (cb) cb.checked = on;
         if (on && section.getBoundingClientRect().top < 0) section.scrollIntoView({ block: 'start' });
     }
+    syncSections();
     renderProgress();
-    if (sidebarShows() === 'files') renderSidebar();
+    if (sidebarShows() !== 'changes') renderSidebar();
 }
 
-function setGroupReviewed(gi, on) {
-    const g = groups[gi];
-    if (on) S.groupsReviewed[g.key] = true; else delete S.groupsReviewed[g.key];
-    store.set('groups:' + sourceKey(), S.groupsReviewed);
-    const section = document.getElementById('s-g' + gi);
-    if (section) {
-        section.classList.toggle('collapsed', on); on ? S.collapsedSections.add('g' + gi) : S.collapsedSections.delete('g' + gi);
-        const cb = section.querySelector('[data-group-reviewed]'); if (cb) cb.checked = on;
-    }
-    renderProgress();
-    if (sidebarShows() === 'groups') renderSidebar();
+/** Sections can share a change, so marking one can finish another. */
+function syncSections() {
+    document.querySelectorAll('#diff-scroll > .section').forEach(s => {
+        const key = s.dataset.key;
+        if (!key) return;
+        const on = isViewed(key[0], +key.slice(1));
+        if (s.classList.contains('viewed') === on) return;
+        s.classList.toggle('viewed', on);
+        s.classList.toggle('collapsed', on);
+        on ? S.collapsedSections.add(key) : S.collapsedSections.delete(key);
+        const cb = s.querySelector('[data-viewed]');
+        if (cb) cb.checked = on;
+        if (on) s.querySelector('.section-head .tag.changed')?.remove();
+        else renderSectionBody(s);
+    });
 }
 
 /** The section being read: the current change's, else the one at the top of the screen. */
@@ -1520,14 +2021,15 @@ function currentGroupIdx() {
 function jumpToGroup(gi, instant = false) {
     const section = document.getElementById('s-g' + gi);
     if (!section) return;
-    if (section.classList.contains('collapsed') && !S.groupsReviewed[groups[gi].key]) {
+    if (section.classList.contains('collapsed') && !isViewed('g', gi)) {
         section.classList.remove('collapsed'); S.collapsedSections.delete('g' + gi);
     }
+    bringIntoFocus(section);
     renderAbove(section);
     renderSectionBody(section);
     section.scrollIntoView({ block: 'start', behavior: instant ? 'auto' : scrollBehavior() });
     const first = groupHunks(gi)[0];
-    if (first) { S.currentHunk = order.indexOf(first.fi + ':' + first.hi); updateNavCounter(); }
+    if (first) setCurrent(order.indexOf(first.fi + ':' + first.hi));
 }
 
 // --- LLM analysis ---
@@ -1559,7 +2061,7 @@ function showSetup(note = '', forLearn = false) {
 
 async function checkForLlm(forLearn = false) {
     try {
-        const resp = await fetch('/api/llm/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const resp = await postJson('/api/llm/check', {});
         const cap = await resp.json();
         if (!resp.ok) throw new Error(cap.error || `HTTP ${resp.status}`);
         S.data.capabilities = cap;
@@ -1659,7 +2161,7 @@ function setFaviconBusy(on) {
     const link = document.querySelector('link[rel="icon"]');
     if (!link) return;
     if (!on) { link.href = '/favicon.svg'; return; }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><g fill="none" stroke-linecap="round" transform="translate(1.4 -1)"><path stroke="#57606a" stroke-width="2.8" d="M7.6 13.8V28.4"/><circle stroke="#57606a" stroke-width="2.8" cx="15.2" cy="13.8" r="7.6"/><path stroke="#58a6ff" stroke-width="3" d="M11.3 13.8h7.8"/></g><circle cx="26" cy="26" r="5.5" fill="#d29922"/></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges"><style>@media(prefers-color-scheme:dark){.body{fill:#fff8ec}}</style><path class="body" fill-rule="evenodd" d="M2 0H4V1H5V2H11V1H12V0H14V2H13V3H14V4H15V9H16V12H15V11H14V13H13V14H11V15H12V16H9V14H7V16H4V15H5V14H3V13H2V11H1V12H0V9H1V4H2V3H3V2H2Z M7 9H9V10H7Z M3 4h3v1h1v3h-1v1h-3v-1h-1v-3h1Z M10 4h3v1h1v3h-1v1h-3v-1h-1v-3h1Z"/><path fill="#ff525f" d="M3 6h3v1h-3Z"/><path fill="#00be70" d="M10 6h3v1h-3Z M11 5h1v3h-1Z"/><circle cx="13" cy="13" r="3" fill="#d29922" shape-rendering="auto"/></svg>`;
     link.href = 'data:image/svg+xml,' + encodeURIComponent(svg);
 }
 
@@ -1675,17 +2177,20 @@ async function runAnalysis({ model, depth, full }) {
     tick();
     const timer = setInterval(tick, 1000);
     try {
-        const resp = await fetch('/api/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, depth, full: !!full }) });
+        const resp = await postJson('/api/analyze', { model, depth, full: !!full });
         const result = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         if (!resp.ok || result.error) throw new Error(result.error || `HTTP ${resp.status}`);
         S.data.intent_groups = result.groups;
         S.data.summary = result.summary || S.data.summary;
         S.data.concerns = result.concerns || [];
+        S.data.copyable_concerns = result.copyable_concerns;
         S.data.llm_error = null;
         S.data.llm_model = result.model;
         S.data.llm_saved_at = null;
         S.mode = 'intent'; store.set('mode', 'intent'); store.set('lastGrouped', 'intent');
         derive();
+        foldSections();
+        S.focus = sinceFocus();
         renderHeader(); renderOverview(); renderSidebar(); renderMain();
         toast(`Grouped by intent with ${modelLabel(result.model)} in ${result.seconds}s${depth === 'thorough' ? ` (${result.tool_calls_made} lookups)` : ''}.`, 'ok');
     } catch (e) {
@@ -1737,14 +2242,21 @@ function learnProgress() {
     return { total: cs.length, passed: cs.filter(c => quizScore(c).passed).length };
 }
 
+/** Between reading the change and using it. */
+function switchApp() { if (!S.static) setArea(S.area === 'preview' ? S.reviewArea || 'review' : 'preview'); }
+
 function setArea(area) {
     if (area === S.area) return;
     if (S.area === 'review') S.reviewScroll = window.scrollY;
+    // Review and Preview each open where they were left.
+    if (S.area === 'preview') B.scroll[B.view] = window.scrollY; else S.reviewArea = S.area;
     S.area = area;
+    document.body.classList.toggle('mode-preview', area === 'preview');
     // Decisions uses Learn's layout: a list in the sidebar, one page beside it.
     document.body.classList.toggle('area-learn', area !== 'review');
     renderHeader(); renderSidebar();
-    if (area === 'learn') { renderLearn(); window.scrollTo({ top: 0 }); }
+    if (area === 'preview') { renderPreview(); window.scrollTo({ top: B.scroll[B.view] || 0 }); }
+    else if (area === 'learn') { renderLearn(); window.scrollTo({ top: 0 }); }
     else if (area === 'decisions') { renderDecisions(); window.scrollTo({ top: 0 }); }
     else { renderOverview(); window.scrollTo({ top: S.reviewScroll }); }
     syncUrl();
@@ -1946,7 +2458,8 @@ function answerQuiz(qi, choice) {
 function resetQuiz() {
     const c = currentConcept();
     if (!c) return;
-    delete S.quiz[quizKey(c)];
+    // Kept as an empty entry, so answers saved elsewhere don't fill it in again on reload.
+    S.quiz[quizKey(c)] = { answers: {} };
     store.set('quiz:' + sourceKey(), S.quiz);
     renderLearn(); renderSidebar(); renderHeader();
     window.scrollTo({ top: 0 });
@@ -2124,7 +2637,7 @@ function startLearn() {
     const l = learnData();
     const saved = store.get('learn', {});
     const models = cap.models || [];
-    const usual = saved.model && (models.some(m => m.id === saved.model) || !models.length) ? saved.model : cap.model;
+    const usual = saved.model && (models.some(m => m.id === saved.model) || !models.length) ? saved.model : (cap.learn_model || cap.model);
     const model = l ? strongerModel(l.model) || usual : usual;
     const reqs = S.data.source?.sessions?.requirements?.length || 0;
     const over = cap.context_budget && cap.context_chars > cap.context_budget;
@@ -2136,6 +2649,7 @@ function startLearn() {
             ${l ? `<p class="muted">The current list is from ${esc(modelLabel(l.model))}. A stronger model may find a better one.</p>` : ''}
             <label class="field-label">Model <span class="muted">via ${esc(cap.llm)}</span></label>${modelFieldHtml('ln-model', model, false)}
             <p class="muted">A stronger model writes better interactive pieces.</p>
+            <label class="check"><input type="checkbox" id="ln-text"${saved.text ? ' checked' : ''}> Text only, with no interactive pieces. Lessons come faster.</label>
             ${over ? `<div class="size-note"><p>This change has <b>${cap.context_chars.toLocaleString()}</b> characters of changed code. By default ${esc(cap.llm)} gets the first ${cap.context_budget.toLocaleString()} (${tokens(cap.context_budget)}).</p>
                 <label class="check"><input type="checkbox" id="ln-full"${saved.full ? ' checked' : ''}> Send all of it (${tokens(cap.context_chars)}), for the lessons too</label></div>` : ''}
             <details class="sent"><summary>What gets sent to ${esc(cap.llm)}</summary><ul>
@@ -2148,7 +2662,7 @@ function startLearn() {
             { label: 'Cancel' },
             { label: l ? 'Look again' : 'Find concepts', primary: true, onClick: () => {
                 const m = document.getElementById('ln-model')?.value.trim() || cap.model;
-                store.set('learn', { model: m, full: !!document.getElementById('ln-full')?.checked });
+                store.set('learn', { model: m, full: !!document.getElementById('ln-full')?.checked, text: !!document.getElementById('ln-text')?.checked });
                 runLearn(null);
             } },
         ],
@@ -2351,7 +2865,7 @@ async function runDecisions(model) {
     renderHeader();
     if (S.area === 'decisions') { renderSidebar(); renderDecisions(); }
     try {
-        const resp = await fetch('/api/decisions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) });
+        const resp = await postJson('/api/decisions', { model });
         const r = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         if (!resp.ok || r.error) throw new Error(r.error || `HTTP ${resp.status}`);
         S.data.decisions = r.decisions;
@@ -2449,7 +2963,7 @@ function lintFigure(html) {
  *  only while the first one helped. */
 async function tidyFigure(c, model) {
     let html = c.lesson.interactive.html, problems = await lintFigure(html), better = null;
-    const post = body => fetch('/api/learn/layout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ concept: c.id, ...body }) })
+    const post = body => postJson('/api/learn/layout', { concept: c.id, ...body })
         .then(resp => resp.json().then(r => resp.ok ? r : null, () => null)).catch(() => null);
     for (let round = 0; round < 2 && problems.length; round++) {
         const busy = S.learnBusy[c.id];
@@ -2490,7 +3004,7 @@ async function runLearn(concept, model) {
     const job = concept || 'outline';
     if (S.learnBusy[job]) return;
     const saved = store.get('learn', {});
-    model = model || saved.model || S.data.capabilities?.model;
+    model = model || saved.model || S.data.capabilities?.learn_model || S.data.capabilities?.model;
     S.learnBusy[job] = { started: Date.now(), model };
     delete S.learnErrors[job];
     setFaviconBusy(true);
@@ -2505,7 +3019,7 @@ async function runLearn(concept, model) {
     renderHeader();
     if (S.area === 'learn') { renderSidebar(); if (shown()) renderLearn(); }
     try {
-        const resp = await fetch('/api/learn', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, full: !!saved.full, concept }) });
+        const resp = await postJson('/api/learn', { model, full: !!saved.full, concept, text_only: !!saved.text });
         const r = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
         if (!resp.ok || r.error) throw new Error(r.error || `HTTP ${resp.status}`);
         if (concept) {
@@ -2542,6 +3056,18 @@ async function runLearn(concept, model) {
 }
 
 // --- Mode / view switches ---
+/** Pick another order. Keeps your place, unless you're still at the top of the page. */
+function switchMode(mode) {
+    if (mode === S.mode) return;
+    const reading = document.getElementById('diff-scroll').getBoundingClientRect().top < 0;
+    const at = reading ? order[S.currentHunk] : null;
+    setMode(mode);
+    if (!at || S.mode !== mode) return;
+    const was = instantScroll;
+    instantScroll = true;
+    revealHunk(...at.split(':').map(Number), null, false);
+    instantScroll = was;
+}
 function setMode(mode) {
     if (mode === 'flow' && !hasFlow()) { toast('No call flow in this diff.'); return; }
     const prev = S.mode;
@@ -2550,7 +3076,8 @@ function setMode(mode) {
     if (mode === 'intent' && !groups.length) { S.mode = prev; buildGroups(); toast('Nothing to group.'); return; }
     store.set('mode', mode);
     if (mode !== 'files') store.set('lastGrouped', mode);
-    S.collapsedSections = new Set([...S.collapsedSections].filter(k => k[0] === 'f'));
+    foldSections();
+    S.focus = sinceFocus();
     renderSidebar();
     S.currentHunk = -1;
     renderHeader(); renderOverview(); renderMain();
@@ -2607,7 +3134,7 @@ function toggleTheme() {
 
 // --- Events ---
 function setupListeners() {
-    document.getElementById('mode-toggle').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) setMode(b.dataset.mode); });
+    document.getElementById('mode-toggle').addEventListener('click', e => { const b = e.target.closest('[data-mode]'); if (b) switchMode(b.dataset.mode); });
     document.getElementById('area-toggle').addEventListener('click', e => { const b = e.target.closest('[data-area]'); if (b) setArea(b.dataset.area); });
     window.addEventListener('message', onFrameMessage);
     document.getElementById('view-toggle').addEventListener('click', e => { const b = e.target.closest('[data-view]'); if (b) setView(b.dataset.view); });
@@ -2626,6 +3153,7 @@ function setupListeners() {
     document.getElementById('next-change').addEventListener('click', () => navigateChange(1));
     document.getElementById('unviewed-toggle').addEventListener('click', e => {
         S.onlyUnviewed = !S.onlyUnviewed;
+        document.body.classList.toggle('only-unviewed', S.onlyUnviewed);
         e.currentTarget.setAttribute('aria-pressed', String(S.onlyUnviewed));
         applyFilter(document.getElementById('toc-filter').value);
     });
@@ -2648,6 +3176,10 @@ function setupListeners() {
             else if (act === 'mode-intent') setMode('intent');
             else if (act === 'mode-flow') setMode('flow');
             else if (act === 'toggle-check') { S.checkOpen = !S.checkOpen; renderOverview(); }
+            else if (act === 'copy-prompt') showPrompt();
+            else if (act === 'clear-focus') clearFocus();
+            else if (act === 'since') showSince(true);
+            else if (act === 'finish-review') finishReview();
             else if (act === 'toggle-asked') { S.askedOpen = !S.askedOpen; renderOverview(); }
             else if (act === 'tab-changes') { S.tab = 'changes'; renderSidebar(); if (isMobile()) document.body.classList.add('sidebar-open'); }
             else if (act === 'learn-start') startLearn();
@@ -2659,6 +3191,14 @@ function setupListeners() {
             else if (act === 'topic-next') stepTopic(1);
             return;
         }
+        const cm = t.closest('[data-compare]');
+        if (cm) { toggleCompare(cm); return; }
+        const fo = t.closest('[data-focus]');
+        if (fo) { focusOne(fo.dataset.focus); return; }
+        const fw = t.closest('[data-flow]');
+        if (fw) { focusFlow(+fw.dataset.flow); return; }
+        const fd = t.closest('[data-finding]');
+        if (fd) { showFinding(+fd.dataset.finding); return; }
         const tp = t.closest('[data-topic]');
         if (tp) { showTopic(tp.dataset.topic); closeMobileSidebar(); return; }
         const mo = t.closest('[data-moment]');
@@ -2717,6 +3257,12 @@ function setupListeners() {
             return;
         }
         // Sidebar
+        const mk = t.closest('[data-mark]');
+        if (mk) {
+            const [kind, i] = mk.dataset.mark.split(':'), on = mk.getAttribute('aria-pressed') !== 'true';
+            setViewed(kind, +i, on);
+            return;
+        }
         const fileRow = t.closest('.tree-file');
         if (fileRow) { jumpToFile(+fileRow.dataset.fi); markCurrentTreeRow(fileRow); return; }
         const dirRow = t.closest('[data-dir]');
@@ -2725,6 +3271,14 @@ function setupListeners() {
         if (entry) {
             if (S.area === 'learn') { setArea('review'); setTimeout(() => jumpToEntry(+entry.dataset.entry), 0); return; }
             jumpToEntry(+entry.dataset.entry); return;
+        }
+        const cf = t.closest('[data-check-fold]');
+        if (cf) {
+            const key = cf.dataset.checkFold, shut = !S.checkShut[key];
+            S.checkShut[key] = shut; store.set('checkShut', S.checkShut);
+            cf.setAttribute('aria-expanded', String(!shut));
+            cf.parentElement.classList.toggle('shut', shut);
+            return;
         }
         const gt = t.closest('[data-group-toggle]');
         if (gt) { gt.closest('.toc-group').classList.toggle('collapsed'); return; }
@@ -2738,11 +3292,9 @@ function setupListeners() {
     });
     document.addEventListener('change', e => {
         const v = e.target.closest('[data-viewed]');
-        if (v) { setViewed(+v.dataset.viewed, v.checked); return; }
+        if (v) { setViewed(v.dataset.viewed[0], +v.dataset.viewed.slice(1), v.checked); return; }
         const ck = e.target.closest('[data-check]');
         if (ck) { setChecked(ck.dataset.check, ck.checked, ck); return; }
-        const g = e.target.closest('[data-group-reviewed]');
-        if (g) setGroupReviewed(+g.dataset.groupReviewed, g.checked);
     });
     document.addEventListener('keydown', e => {
         if (e.key === 'Enter' && e.target.matches('.expand[data-expand]')) { expandGap(e.target); return; }
@@ -2753,11 +3305,17 @@ function setupListeners() {
             if (document.body.classList.contains('sidebar-open')) { closeMobileSidebar(); return; }
             if (e.target.id === 'toc-filter') { e.target.value = ''; applyFilter(''); e.target.blur(); return; }
             if (e.target.tagName === 'INPUT') { e.target.blur(); return; }
+            if (S.focus && S.area === 'review') { clearFocus(); e.preventDefault(); return; }
         }
         if (modalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
         if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+        if (S.area === 'preview') {
+            const fn = { ...previewKeys, x: switchApp, l: () => setArea('learn'), d: () => setArea('decisions'), b: toggleSidebar, t: toggleTheme, '?': () => document.getElementById('shortcut-modal').classList.toggle('hidden') }[e.key];
+            if (fn) { fn(); e.preventDefault(); }
+            return;
+        }
         if (S.area === 'decisions') {
-            const decisionKeys = {
+            const decisionKeys = { x: switchApp,
                 d: () => setArea('review'), l: () => setArea('learn'), j: () => stepTopic(1), k: () => stepTopic(-1),
                 b: toggleSidebar, t: toggleTheme,
                 '?': () => document.getElementById('shortcut-modal').classList.toggle('hidden'),
@@ -2767,7 +3325,7 @@ function setupListeners() {
             return;
         }
         if (S.area === 'learn') {
-            const learnKeys = {
+            const learnKeys = { x: switchApp,
                 l: () => setArea('review'), d: () => setArea('decisions'), j: () => stepConcept(1), k: () => stepConcept(-1),
                 e: () => setLearnTab('explain'), q: () => setLearnTab('quiz'),
                 b: toggleSidebar, t: toggleTheme,
@@ -2778,11 +3336,16 @@ function setupListeners() {
             return;
         }
         const keys = {
-            l: () => setArea('learn'), d: () => setArea('decisions'),
+            l: () => setArea('learn'), d: () => setArea('decisions'), x: switchApp,
             j: () => navigateChange(1), k: () => navigateChange(-1),
             n: () => jumpSection(1), p: () => jumpSection(-1),
-            f: () => setMode('files'), i: () => setMode('intent'), r: () => setMode('flow'),
+            f: () => switchMode('files'), i: () => switchMode('intent'), r: () => switchMode('flow'),
             u: () => setView('unified'), s: () => setView('split'),
+            o: () => {
+                if (S.focus) { clearFocus(); return; }
+                const i = grouped() ? currentGroupIdx() : currentFileIdx();
+                if (i >= 0) focusOne((grouped() ? 'g' : 'f') + i);
+            },
             m: () => setHideNoise(!S.hideNoise),
             w: () => setWrap(!S.wrap),
             b: toggleSidebar, t: toggleTheme,
@@ -2791,23 +3354,24 @@ function setupListeners() {
                 if (grouped() && groups.length) {
                     const gi = currentGroupIdx();
                     if (gi < 0) return;
-                    const on = !S.groupsReviewed[groups[gi].key];
-                    setGroupReviewed(gi, on);
+                    const on = !isViewed('g', gi);
+                    setViewed('g', gi, on);
                     if (!on) return;
-                    const next = groups.findIndex((g, i) => i > gi && !S.groupsReviewed[g.key]);
-                    const any = next >= 0 ? next : groups.findIndex(g => !S.groupsReviewed[g.key]);
+                    const inFocus = groups.findIndex((_, i) => S.focus?.keys.has('g' + i) && !isViewed('g', i));
+                    const next = inFocus >= 0 ? inFocus : groups.findIndex((_, i) => i > gi && !isViewed('g', i));
+                    const any = next >= 0 ? next : groups.findIndex((_, i) => !isViewed('g', i));
                     if (any >= 0) jumpToGroup(any, true); else toast('All sections viewed.');
                     return;
                 }
                 const fi = currentFileIdx();
                 if (fi < 0) return;
-                const on = !S.viewed[S.data.files[fi].new_path];
-                setViewed(fi, on);
+                const on = !isViewed('f', fi);
+                setViewed('f', fi, on);
                 // Marking viewed moves on to the next unviewed file (Gerrit's "reviewed, next").
                 if (on && S.mode === 'files') {
-                    const ord = fileOrder();
-                    const next = ord.slice(ord.indexOf(fi) + 1).find(i => !S.viewed[S.data.files[i].new_path]) ?? -1;
-                    if (next >= 0) jumpToFile(next);
+                    const ord = fileOrder(), rest = ord.slice(ord.indexOf(fi) + 1).concat(ord);
+                    const next = rest.find(i => !isViewed('f', i));
+                    if (next !== undefined) jumpToFile(next); else toast('All files viewed.');
                 }
             },
             '/': () => { if (isMobile()) document.body.classList.add('sidebar-open'); document.getElementById('toc-filter').focus(); },
@@ -2854,16 +3418,105 @@ function toast(msg, kind = '', ms = 4500) {
     el.innerHTML = `<span>${esc(msg)}</span><button class="x" aria-label="Dismiss">✕</button>`;
     el.querySelector('.x').onclick = () => el.remove();
     area.appendChild(el);
-    while (area.children.length > 3) area.firstChild.remove();
+    [...area.querySelectorAll('.toast:not(#stale-notice)')].slice(0, -3).forEach(old => old.remove());
     setTimeout(() => el.remove(), ms);
 }
 
+/** Send JSON to the server. It says which code the page shows, since another tab may have refreshed the review. */
+function postJson(path, body, options = {}) {
+    return fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Perspica-Key': S.data?.key || '' }, body: JSON.stringify(body), ...options });
+}
+
+// --- When the code changes while the review is open ---
+const CHECK_EVERY = 4000;
+const stale = {
+    last: null,        // the code as of the last check, which has to hold still before the notice shows
+    dismissed: null,   // the code that was there when the notice was dismissed
+    quietUntil: 0,     // and how long to leave it at that, since an agent may be writing more
+};
+
+function watchForChanges() {
+    if (S.static || !S.data.can_change) return;
+    const check = async () => {
+        if (document.hidden) return;
+        let now;
+        try { now = await (await fetch('/api/changed')).json(); } catch { return; }
+        if (!now.key) return;
+        const steady = now.key === stale.last;
+        stale.last = now.key;
+        if (now.key === S.data.key) { document.getElementById('stale-notice')?.remove(); return; }
+        if (!steady || now.key === stale.dismissed || Date.now() < stale.quietUntil) return;
+        showStale(now);
+    };
+    const loop = () => setTimeout(async () => { await check(); loop(); }, CHECK_EVERY);
+    check().then(loop);
+    document.addEventListener('visibilitychange', check);
+}
+
+function showStale(now) {
+    const n = now.files.length, first = now.files[0];
+    const where = !n ? '' : `<span class="where">${esc(first)}</span>${n > 1 ? ` and ${n - 1} other file${pl(n - 1)}` : ''}`;
+    const kept = [hasLlmGroups() && 'analysis', learnData()?.concepts?.length && 'lessons', S.data.decisions && 'decisions'].filter(Boolean);
+    let el = document.getElementById('stale-notice');
+    if (el?.dataset.key === now.key) return;
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'stale-notice';
+        el.className = 'toast';
+        el.setAttribute('role', 'status');
+        document.getElementById('toast-area').appendChild(el);
+    }
+    el.dataset.key = now.key;
+    el.innerHTML = `<div class="stale-text"><strong>The code has changed</strong>${where ? `<div>${where}</div>` : ''}${
+        kept.length ? `<div>Your ${kept.join(' and ')} will need another run.</div>` : ''}</div>
+        <div class="stale-actions"><button class="plain-btn" data-stale="later">Not now</button><button class="accent-btn primary" data-stale="refresh">Refresh</button></div>`;
+    el.querySelector('[data-stale="later"]').onclick = () => {
+        stale.dismissed = now.key;
+        stale.quietUntil = Date.now() + 2 * 60 * 1000;
+        el.remove();
+    };
+    el.querySelector('[data-stale="refresh"]').onclick = e => refreshReview(e.currentTarget);
+}
+
+/** Review the code as it is now. The page reloads, and the URL brings you back to where you were. */
+async function refreshReview(btn, sure = false) {
+    // Both versions stop with it. preview.js isn't in an exported page, and neither is this button.
+    if (!sure) { clearing('Clear and refresh', () => refreshReview(btn, true), true); return; }
+    btn.disabled = true;
+    btn.textContent = 'Refreshing…';
+    try {
+        await sendProgress();
+        const resp = await postJson('/api/refresh', {});
+        if (!resp.ok) throw new Error((await resp.json()).error);
+        if (progressTimer) await sendProgress();
+        location.reload();
+    } catch (e) {
+        toast(truncate(e.message || 'Couldn\'t reach perspica. Is it still running?', 300), 'error', 9000);
+        btn.disabled = false;
+        btn.textContent = 'Refresh';
+    }
+}
 
 // --- Posting the review on your pull request ---
 /** The author's quiz answers, kept by the server so a PR comment can carry their first-try score. */
 function saveQuizAnswers(answers) {
     if (S.static || !answers.length) return;
-    fetch('/api/quiz', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answers }) }).catch(() => {});
+    postJson('/api/quiz', { answers, key: S.data.key }).catch(() => {});
+}
+
+/** Answers saved by the server, from `perspica learn` or another browser, for concepts this browser hasn't
+ *  started. The latest answer to each question is the one shown. */
+function mergeSavedQuiz(answers) {
+    for (const c of learnData()?.concepts || []) {
+        const k = quizKey(c);
+        if (S.quiz[k]) continue;
+        const entry = { answers: {} };
+        (c.lesson?.quiz || []).forEach((q, i) => {
+            const mine = answers.filter(a => a.concept === k && a.question === q.question);
+            if (mine.length) entry.answers[i] = mine[mine.length - 1].choice;
+        });
+        if (Object.keys(entry.answers).length) S.quiz[k] = entry;
+    }
 }
 
 /** Answers given in this browser before the server kept them. The server keeps the first it sees. */
@@ -2878,7 +3531,7 @@ function localQuizAnswers() {
 
 async function loadPr(fresh = false) {
     try {
-        const resp = await fetch('/api/pr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fresh }) });
+        const resp = await postJson('/api/pr', { fresh });
         S.pr = await resp.json();
     } catch { S.pr = null; }
     renderPostButton();
@@ -2965,7 +3618,7 @@ function updatePostPreview() {
             const settings = postSettings();
             // What's posted leaves out choices that can't apply now.
             for (const [id, key] of [['po-concerns', 'concerns'], ['po-lessons', 'lessons'], ['po-score', 'quiz_score'], ['po-ask', 'ask_quiz'], ['po-require', 'require_quiz']]) if (document.getElementById(id)?.disabled) settings[key] = false;
-            const resp = await fetch('/api/pr/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings }) });
+            const resp = await postJson('/api/pr/preview', { settings });
             const p = await resp.json();
             if (seq !== previewSeq) return;
             if (!resp.ok) throw new Error(p.error || `HTTP ${resp.status}`);
@@ -2982,7 +3635,7 @@ async function postComment(pr) {
     for (const [id, key] of [['po-concerns', 'concerns'], ['po-lessons', 'lessons'], ['po-score', 'quiz_score'], ['po-ask', 'ask_quiz'], ['po-require', 'require_quiz']]) if (document.getElementById(id)?.disabled) sent[key] = false;
     // Saved as chosen; sent as it can apply.
     try {
-        const resp = await fetch('/api/pr/post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: sent }) });
+        const resp = await postJson('/api/pr/post', { settings: sent });
         const r = await resp.json();
         if (!resp.ok) throw new Error(r.error || `HTTP ${resp.status}`);
         await loadPr();
@@ -3076,6 +3729,23 @@ function fileLang(fi) {
     if (LANG_MAP[f.language]) return LANG_MAP[f.language];
     return EXT_MAP[(f.new_path.split('.').pop() || '').toLowerCase()] || null;
 }
+
+/** highlight.js misses regexes inside `${…}`, so one holding a backtick starts a string that runs on for pages. */
+function teachRegexInTemplates() {
+    if (typeof hljs === 'undefined') return;
+    const regex = { className: 'regexp', begin: /(?<=[(,=:[!&|?]\s*)\/(?![*\/])(?:[^\/\\\n[]|\\.|\[(?:[^\]\\\n]|\\.)*\])+\/[a-z]*/, relevance: 0 };
+    for (const lang of ['javascript', 'typescript']) {
+        const seen = new Set();
+        const walk = (mode) => {
+            if (!mode || typeof mode !== 'object' || seen.has(mode)) return;
+            seen.add(mode);
+            if ((mode.className || mode.scope) === 'subst' && Array.isArray(mode.contains)) mode.contains.unshift(regex);
+            for (const m of [...(mode.contains || []), ...(mode.variants || []), mode.starts]) walk(m);
+        };
+        walk(hljs.getLanguage(lang));
+    }
+}
+teachRegexInTemplates();
 
 function highlightFile(fi) {
     if (hlCache.has(fi)) return hlCache.get(fi);

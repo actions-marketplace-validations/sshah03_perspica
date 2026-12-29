@@ -17,14 +17,16 @@ name = "perspica"
 path = "src/main.rs"
 
 [dependencies]
-perspica-core = { path = "../perspica-core", version = "0.5.1" }
+perspica-core = { path = "../perspica-core", version = "0.8.0" }
 clap = { version = "4", features = ["derive"] }
 colored = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "signal"] }
 axum = "0.8"
-rust-embed = "8"
 open = "5"
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
+# Passes a page's WebSockets on to the app behind it.
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # GitHub links to a file in a pull request by the SHA-256 of its path.
